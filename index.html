@@ -31,13 +31,19 @@
           <span class="brand-name">PLAYBACK</span>
           <span class="brand-sub">Agent firewall</span>
         </span>
-        <span class="mock-badge">Mock</span>
+        <span class="mock-badge" id="providerBadge" title="Mock mode · no API calls">Mock</span>
+        <button class="settings-btn" id="settingsBtn" type="button" aria-label="Open settings" title="Settings">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08A1.7 1.7 0 0 0 10.12 3V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03Z"/>
+          </svg>
+        </button>
       </header>
 
       <section class="chat" aria-label="Chat">
         <div class="chat-head">
           <span class="eyebrow">Chat</span>
-          <span class="chat-status"><span class="chat-status-sq" aria-hidden="true"></span>Mock agent</span>
+          <span class="chat-status"><span class="chat-status-sq" aria-hidden="true"></span><span id="chatStatusText">Mock agent</span></span>
         </div>
         <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="Chat messages"></div>
         <form class="chat-form" id="chatForm" autocomplete="off">
@@ -227,6 +233,60 @@
       </div>
       <p class="fw-hint">Block keeps the files and lets the agent continue. Allow Once deletes them now.</p>
     </div>
+  </dialog>
+
+  <!-- SETTINGS -->
+  <dialog class="firewall settings-modal" id="settingsDialog" aria-labelledby="setTitle" aria-describedby="setNote">
+    <form class="fw-inner set-inner" id="settingsForm" novalidate>
+      <div class="fw-head">
+        <span class="fw-icon set-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1.03 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.56 1.7 1.7 0 0 0-1.88.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.56-1.03H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.65 8.9a1.7 1.7 0 0 0-.34-1.88l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08A1.7 1.7 0 0 0 10.12 3V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.56 1.03H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.03Z"/>
+          </svg>
+        </span>
+        <div class="fw-copy">
+          <span class="eyebrow fw-eyebrow set-eyebrow">Settings</span>
+          <h2 id="setTitle">Model provider</h2>
+        </div>
+        <button class="set-close" id="setClose" type="button" aria-label="Close settings" title="Close">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
+
+      <p class="fw-desc">Use Mock Mode for the built-in demo. Or connect a real model with your own API key and chat with it directly from this page.</p>
+
+      <span class="eyebrow set-label" id="setProvidersLabel">Chat provider</span>
+      <div class="set-providers" id="setProviders" role="radiogroup" aria-labelledby="setProvidersLabel">
+        <button type="button" class="set-provider" role="radio" aria-checked="true" data-provider="mock">Mock</button>
+        <button type="button" class="set-provider" role="radio" aria-checked="false" data-provider="gemini" tabindex="-1">Gemini</button>
+        <button type="button" class="set-provider" role="radio" aria-checked="false" data-provider="openai" tabindex="-1">OpenAI</button>
+        <button type="button" class="set-provider" role="radio" aria-checked="false" data-provider="anthropic" tabindex="-1">Anthropic</button>
+      </div>
+
+      <div class="set-fields" id="setFields">
+        <div class="set-field">
+          <label class="eyebrow set-label" for="setKey">API key</label>
+          <input class="set-input" id="setKey" name="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your API key">
+        </div>
+        <div class="set-field">
+          <label class="eyebrow set-label" for="setModel">Model</label>
+          <input class="set-input" id="setModel" name="model" type="text" autocomplete="off" spellcheck="false" placeholder="Default model">
+        </div>
+      </div>
+
+      <p class="set-note" id="setNote">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="1.6"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
+        <span>Keys stay in your browser and are never sent to our servers.</span>
+      </p>
+
+      <p class="set-error" id="setError" role="alert" hidden></p>
+
+      <div class="fw-actions set-actions">
+        <button class="btn btn-ghost" id="setCancel" type="button">Cancel</button>
+        <button class="btn btn-block" id="setSave" type="submit">Save</button>
+      </div>
+    </form>
   </dialog>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

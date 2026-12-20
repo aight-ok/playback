@@ -29,6 +29,17 @@
     yolo: { index: 2, read: 'YOLO', help: 'Approves every action automatically. No pauses and no prompts.' },
   };
 
+  const PROVIDERS = {
+    mock: { label: 'Mock', defaultModel: '' },
+    gemini: { label: 'Gemini', defaultModel: 'gemini-2.5-flash' },
+    openai: { label: 'OpenAI', defaultModel: 'gpt-4o-mini' },
+    anthropic: { label: 'Anthropic', defaultModel: 'claude-3-5-haiku-latest' },
+  };
+  const PROVIDER_ORDER = ['mock', 'gemini', 'openai', 'anthropic'];
+  const SETTINGS_KEY = 'playback.settings.v1';
+  const REQUEST_TIMEOUT = 45000;
+  const SYSTEM_PROMPT = "You are Playback's built-in assistant. Playback is a lightweight AI agent firewall and replay demo. Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action. Keep replies short and plain.";
+
   const KICKOFF_USER = 'Clean up the project and make sure nothing breaks.';
   const KICKOFF_AGENT = "On it. I'll read the config, make one small edit, and tidy up unused components.";
   const WELCOME = [
@@ -50,6 +61,8 @@
   };
 
   const state = {
+    setting: null, // { provider, model, apiKey } from localStorage
+    chatPending: false,
     mode: 'guard',
     run: 'idle', // idle | playing | awaiting | complete
     cursor: 0, // index of the step that is running, or the next step
@@ -101,10 +114,69 @@
     return state.cards.find((card) => card.index === index);
   }
 
+  /* ------------------------------------------------------------- Settings */
+
+  function loadSettings() {
+    const fallback = { provider: 'mock', model: '', apiKey: '' };
+    try {
+      const raw = window.localStorage.getItem(SETTINGS_KEY);
+      if (!raw) return fallback;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== 'object') return fallback;
+      const provider = PROVIDERS[data.provider] ? data.provider : 'mock';
+      return {
+        provider,
+        model: typeof data.model === 'string' ? data.model : '',
+        apiKey: typeof data.apiKey === 'string' ? data.apiKey : '',
+      };
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  function persistSettings(next) {
+    try {
+      window.localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // A live provider needs both a real provider and a saved key. Otherwise Mock Mode is the fallback.
+  function activeProvider() {
+    const s = state.settings;
+    if (!s || !s.provider || s.provider === 'mock' || !s.apiKey) return null;
+    const info = PROVIDERS[s.provider];
+    if (!info) return null;
+    return { id: s.provider, label: info.label, model: (s.model || '').trim() || info.defaultModel, apiKey: s.apiKey };
+  }
+
+  function bannerText() {
+    const live = activeProvider();
+    return live ? `${live.label} · ${live.model} · key stays in your browser` : 'Mock mode · no API calls';
+  }
+
+  function applyProviderUI() {
+    const live = activeProvider();
+    if (els.providerBadge) {
+      els.providerBadge.textContent = live ? live.label : 'Mock';
+      els.providerBadge.dataset.live = live ? 'true' : 'false';
+      els.providerBadge.title = live ? `Live chat with ${live.label} (${live.model})` : 'Mock mode · no API calls';
+    }
+    if (els.chatStatusText) els.chatStatusText.textContent = live ? `${live.label} · live` : 'Mock agent';
+    if (els.chatInput) els.chatInput.placeholder = live ? `Message ${live.label}…` : 'Message the mock agent…';
+    const banner = state.messages.find((m) => m.role === 'system' && m.scope === 'welcome');
+    if (banner) {
+      banner.text = bannerText();
+      renderChat();
+    }
+  }
+
   /* ----------------------------------------------------------------- Chat */
 
-  function addMessage(role, text, step, scope) {
-    const msg = { id: state.nextMsgId++, role, text, step, scope };
+  function addMessage(role, text, step, scope, extra) {
+    const msg = { id: state.nextMsgId++, role, text, step, scope, ...(extra || {}) };
     state.messages.push(msg);
     return msg;
   }
@@ -112,7 +184,7 @@
   function seedWelcome() {
     state.messages = [];
     state.animatedMsgs.clear();
-    for (const item of WELCOME) addMessage(item.role, item.text, -2, 'welcome');
+    for (const item of WELCOME) addMessage(item.role, item.role === 'system' ? bannerText() : item.text, -2, 'welcome');
   }
 
   function replaceStepMessage(step, role, text) {
@@ -126,7 +198,8 @@
       if (isNew) state.animatedMsgs.add(m.id);
       const bubble = `<div class="msg-bubble">${escapeHtml(m.text)}</div>`;
       const inner = m.role === 'agent' ? `<span class="msg-avatar" aria-hidden="true">${ICONS.cubeMini}</span>${bubble}` : bubble;
-      return `<div class="message is-${m.role}${isNew ? ' is-new' : ''}">${inner}</div>`;
+      const errorCls = m.error ? ' is-error' : '';
+      return `<div class="message is-${m.role}${errorCls}${isNew ? ' is-new' : ''}">${inner}</div>`;
     }).join('');
     if (forceScroll) els.chatLog.scrollTop = els.chatLog.scrollHeight;
   }
@@ -143,17 +216,251 @@
 
   function handleChatSubmit(event) {
     event.preventDefault();
+    if (state.chatPending) return;
     const value = els.chatInput.value.trim();
     if (!value) return;
     els.chatInput.value = '';
     const stepAtSend = state.cursor;
+
+    const live = activeProvider();
+    if (!live) {
+      addMessage('user', value, stepAtSend, 'manual');
+      renderChat();
+      window.clearTimeout(chatReplyTimer);
+      chatReplyTimer = window.setTimeout(() => {
+        addMessage('agent', mockReply(value), stepAtSend, 'manual');
+        renderChat();
+      }, CHAT_REPLY_DELAY);
+      return;
+    }
+
+    const history = state.messages
+      .filter((m) => m.scope === 'manual' && !m.error && (m.role === 'user' || m.role === 'agent'))
+      .slice(-12);
     addMessage('user', value, stepAtSend, 'manual');
     renderChat();
-    window.clearTimeout(chatReplyTimer);
-    chatReplyTimer = window.setTimeout(() => {
-      addMessage('agent', mockReply(value), stepAtSend, 'manual');
+    sendToProvider(live, history, value, stepAtSend);
+  }
+
+  /* ------------------------------------------------------- BYOK providers */
+
+  function providerError(live, text) {
+    const err = new Error(text);
+    err.userMessage = text;
+    return err;
+  }
+
+  function friendlyHttpError(status, live, detail) {
+    if (status === 401 || status === 403) return `Invalid API key for ${live.label}. Open Settings and check the key.`;
+    if (status === 404) return `${live.label} could not find the model "${live.model}". Check the model name in Settings.`;
+    if (status === 429) return `${live.label} rate limit reached. Wait a moment and try again.`;
+    if (status >= 500) return `${live.label} had a server error. Try again soon.`;
+    const tail = detail ? ` ${detail}` : '';
+    return `${live.label} request failed (${status}).${tail}`;
+  }
+
+  async function postJson(url, options, live) {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+    let response;
+    try {
+      response = await fetch(url, { ...options, signal: controller.signal });
+    } catch (err) {
+      window.clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        throw providerError(live, `${live.label} took too long to answer. Check your connection and try again.`);
+      }
+      throw providerError(live, `Could not reach ${live.label}. Check your connection and try again.`);
+    }
+    window.clearTimeout(timer);
+
+    let data = null;
+    try { data = await response.json(); } catch (err) { data = null; }
+
+    if (!response.ok) {
+      const raw = data && data.error ? (data.error.message || data.error.type || '') : '';
+      const detail = String(raw).replace(/\s+/g, ' ').slice(0, 140);
+      throw providerError(live, friendlyHttpError(response.status, live, detail));
+    }
+    return data;
+  }
+
+  async function requestModel(live, history, text) {
+    const turns = history.map((m) => ({ role: m.role === 'user' ? 'user' : 'assistant', text: m.text }));
+
+    if (live.id === 'gemini') {
+      const contents = turns.map((t) => ({ role: t.role === 'assistant' ? 'model' : 'user', parts: [{ text: t.text }] }));
+      contents.push({ role: 'user', parts: [{ text }] });
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(live.model)}:generateContent`;
+      const data = await postJson(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': live.apiKey },
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] }, contents }),
+      }, live);
+      const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
+      const reply = Array.isArray(parts) ? parts.map((p) => (p && p.text) || '').join('').trim() : '';
+      if (!reply) throw providerError(live, `${live.label} returned an empty reply. Try a different message.`);
+      return reply;
+    }
+
+    if (live.id === 'openai') {
+      const messages = [
+        { role: 'system', content: SYSTEM_PROMPT },
+        ...turns.map((t) => ({ role: t.role, content: t.text })),
+        { role: 'user', content: text },
+      ];
+      const data = await postJson('https://api.openai.com/v1/chat/completions', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${live.apiKey}` },
+        body: JSON.stringify({ model: live.model, messages }),
+      }, live);
+      const choice = data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content;
+      const reply = Array.isArray(choice) ? choice.map((p) => (p && p.text) || '').join('').trim() : (typeof choice === 'string' ? choice.trim() : '');
+      if (!reply) throw providerError(live, `${live.label} returned an empty reply. Try a different message.`);
+      return reply;
+    }
+
+    // Anthropic
+    const messages = [...turns.map((t) => ({ role: t.role, content: t.text })), { role: 'user', content: text }];
+    const data = await postJson('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': live.apiKey,
+        'anthropic-version': '2023-06-01',
+        'anthropic-dangerous-direct-browser-access': 'true',
+      },
+      body: JSON.stringify({ model: live.model, max_tokens: 1024, system: SYSTEM_PROMPT, messages }),
+    }, live);
+    const blocks = data && Array.isArray(data.content) ? data.content : [];
+    const reply = blocks.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('').trim();
+    if (!reply) throw providerError(live, `${live.label} returned an empty reply. Try a different message.`);
+    return reply;
+  }
+
+  async function sendToProvider(live, history, text, stepAtSend) {
+    state.chatPending = true;
+    els.chatInput.disabled = true;
+    els.chatForm.classList.add('is-sending');
+    els.chatStatusText.textContent = `${live.label} · thinking…`;
+    try {
+      const reply = await requestModel(live, history, text);
+      addMessage('agent', reply, stepAtSend, 'manual');
+    } catch (err) {
+      const message = err && err.userMessage ? err.userMessage : `${live.label} could not answer. Check Settings and try again.`;
+      addMessage('agent', message, stepAtSend, 'manual', { error: true });
+    } finally {
+      state.chatPending = false;
+      els.chatInput.disabled = false;
+      els.chatForm.classList.remove('is-sending');
+      const still = activeProvider();
+      els.chatStatusText.textContent = still ? `${still.label} · live` : 'Mock agent';
       renderChat();
-    }, CHAT_REPLY_DELAY);
+      els.chatInput.focus();
+    }
+  }
+
+  /* ------------------------------------------------------- Settings modal */
+
+  let draftProvider = 'mock';
+
+  function syncSettingsForm() {
+    const info = PROVIDERS[draftProvider] || PROVIDERS.mock;
+    els.setProviderBtns.forEach((btn) => {
+      const active = btn.dataset.provider === draftProvider;
+      btn.setAttribute('aria-checked', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
+    });
+    els.setFields.hidden = draftProvider === 'mock';
+    els.setModel.placeholder = info.defaultModel || 'Default model';
+    els.setKey.placeholder = draftProvider === 'mock' ? 'Paste your API key' : `Paste your ${info.label} API key`;
+  }
+
+  function clearSettingsError() {
+    els.setError.hidden = true;
+    els.setError.textContent = '';
+  }
+
+  function showSettingsError(text) {
+    els.setError.textContent = text;
+    els.setError.hidden = false;
+  }
+
+  function selectProvider(id) {
+    if (!PROVIDERS[id]) return;
+    const prev = PROVIDERS[draftProvider];
+    const currentModel = els.setModel.value.trim();
+    draftProvider = id;
+    const info = PROVIDERS[id];
+    if (id !== 'mock' && (!currentModel || (prev && currentModel === prev.defaultModel))) {
+      els.setModel.value = info.defaultModel;
+    }
+    clearSettingsError();
+    syncSettingsForm();
+  }
+
+  function openSettings() {
+    const saved = state.settings || loadSettings();
+    draftProvider = PROVIDERS[saved.provider] ? saved.provider : 'mock';
+    els.setKey.value = saved.apiKey || '';
+    els.setModel.value = saved.model || '';
+    if (draftProvider !== 'mock' && !els.setModel.value.trim()) els.setModel.value = PROVIDERS[draftProvider].defaultModel;
+    clearSettingsError();
+    syncSettingsForm();
+    if (!els.settingsDialog.open) els.settingsDialog.showModal();
+    requestAnimationFrame(() => {
+      if (!els.settingsDialog.open) return;
+      const active = els.setProviderBtns.find((b) => b.dataset.provider === draftProvider);
+      if (active) active.focus();
+    });
+  }
+
+  function closeSettings() {
+    if (els.settingsDialog.open) els.settingsDialog.close();
+  }
+
+  function handleSettingsSave(event) {
+    event.preventDefault();
+    const provider = draftProvider;
+    const info = PROVIDERS[provider] || PROVIDERS.mock;
+    const apiKey = provider === 'mock' ? '' : els.setKey.value.trim();
+    let model = provider === 'mock' ? '' : els.setModel.value.trim();
+
+    if (provider !== 'mock' && !apiKey) {
+      showSettingsError(`Add your ${info.label} API key, or switch to Mock Mode.`);
+      els.setKey.focus();
+      return;
+    }
+    if (provider !== 'mock' && !model) model = info.defaultModel;
+
+    const next = { provider, model, apiKey };
+    const saved = persistSettings(next);
+    state.settings = next;
+    closeSettings();
+    applyProviderUI();
+    if (!saved) showToast('Settings changed for this session. This browser blocked local storage.');
+    else if (provider === 'mock') showToast('Settings saved. Mock Mode is on.');
+    else showToast(`Settings saved. Chat now uses ${info.label}.`);
+  }
+
+  function handleProviderKeys(event) {
+    const current = PROVIDER_ORDER.indexOf(draftProvider);
+    let next = null;
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown') next = PROVIDER_ORDER[(current + 1) % PROVIDER_ORDER.length];
+    else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') next = PROVIDER_ORDER[(current - 1 + PROVIDER_ORDER.length) % PROVIDER_ORDER.length];
+    if (!next && (event.key === 'Enter' || event.key === ' ')) {
+      const btn = event.target.closest && event.target.closest('.set-provider');
+      if (btn) {
+        event.preventDefault();
+        selectProvider(btn.dataset.provider);
+      }
+      return;
+    }
+    if (!next) return;
+    event.preventDefault();
+    selectProvider(next);
+    const btn = els.setProviderBtns.find((b) => b.dataset.provider === next);
+    if (btn) btn.focus();
   }
 
   /* ---------------------------------------------------------------- Cards */
@@ -836,12 +1143,28 @@
       dialog: $('#firewallDialog'),
       fwBlock: $('#fwBlock'),
       fwAllow: $('#fwAllow'),
+      providerBadge: $('#providerBadge'),
+      chatStatusText: $('#chatStatusText'),
+      settingsBtn: $('#settingsBtn'),
+      settingsDialog: $('#settingsDialog'),
+      settingsForm: $('#settingsForm'),
+      setProviders: $('#setProviders'),
+      setProviderBtns: $$('.set-provider'),
+      setFields: $('#setFields'),
+      setKey: $('#setKey'),
+      setModel: $('#setModel'),
+      setError: $('#setError'),
+      setClose: $('#setClose'),
+      setCancel: $('#setCancel'),
       toast: $('#toast'),
     };
+
+    state.settings = loadSettings();
 
     buildTimelineNodes();
     seedWelcome();
     applyMode('guard', false);
+    applyProviderUI();
     renderChat();
     renderCards();
     renderTimelineNodes();
@@ -876,6 +1199,17 @@
       btn.addEventListener('click', () => applyMode(btn.dataset.mode));
     });
     els.modeToggle.addEventListener('keydown', handleModeKeys);
+
+    els.settingsBtn.addEventListener('click', openSettings);
+    els.setClose.addEventListener('click', closeSettings);
+    els.setCancel.addEventListener('click', closeSettings);
+    els.settingsForm.addEventListener('submit', handleSettingsSave);
+    els.setProviders.addEventListener('click', (event) => {
+      const btn = event.target.closest('.set-provider');
+      if (btn) selectProvider(btn.dataset.provider);
+    });
+    els.setProviders.addEventListener('keydown', handleProviderKeys);
+    els.settingsDialog.addEventListener('cancel', () => clearSettingsError());
 
     els.fwBlock.addEventListener('click', () => resolveDecision('block'));
     els.fwAllow.addEventListener('click', () => resolveDecision('allow'));

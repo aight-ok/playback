@@ -236,6 +236,40 @@ button {
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--muted);
+  white-space: nowrap;
+}
+
+.mock-badge[data-live="true"] {
+  border-color: rgba(103, 181, 141, 0.38);
+  background: rgba(103, 181, 141, 0.1);
+  color: var(--green-soft);
+}
+
+.settings-btn {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  margin-left: 2px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.settings-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.settings-btn svg {
+  width: 15px;
+  height: 15px;
 }
 
 /* Chat */
@@ -367,6 +401,21 @@ button {
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--faint);
+}
+
+.message.is-agent.is-error .msg-bubble {
+  border-color: rgba(216, 106, 98, 0.32);
+  background: rgba(216, 106, 98, 0.08);
+  color: var(--red-soft);
+}
+
+.chat-form.is-sending button {
+  opacity: 0.45;
+  pointer-events: none;
+}
+
+.chat-form input:disabled {
+  opacity: 0.6;
 }
 
 .chat-form {
@@ -2033,6 +2082,184 @@ button {
   color: var(--faint);
 }
 
+/* ---------- Settings modal ------------------------------------------------ */
+
+.settings-modal {
+  width: min(500px, calc(100vw - 28px));
+}
+
+.settings-modal .fw-inner::before {
+  background: linear-gradient(90deg, var(--blue) 0%, rgba(111, 159, 198, 0.3) 42%, transparent 100%);
+}
+
+.set-icon {
+  border-color: rgba(111, 159, 198, 0.28);
+  background: linear-gradient(150deg, rgba(111, 159, 198, 0.16), rgba(111, 159, 198, 0.05));
+  color: var(--blue-soft);
+}
+
+.set-eyebrow {
+  color: var(--blue-soft);
+}
+
+.set-close {
+  display: grid;
+  place-items: center;
+  width: 32px;
+  height: 32px;
+  flex: none;
+  margin-left: auto;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.set-close:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: var(--line-strong);
+  color: var(--text);
+}
+
+.set-close svg {
+  width: 14px;
+  height: 14px;
+}
+
+.set-label {
+  display: block;
+  margin-bottom: 7px;
+}
+
+.set-providers {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgba(0, 0, 0, 0.28);
+}
+
+.set-provider {
+  height: 36px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease, border-color 0.16s ease;
+}
+
+.set-provider:hover {
+  color: var(--text-soft);
+  background: rgba(255, 255, 255, 0.045);
+}
+
+.set-provider[aria-checked="true"] {
+  border-color: rgba(255, 255, 255, 0.18);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.13), rgba(255, 255, 255, 0.06));
+  color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1), 0 6px 14px rgba(0, 0, 0, 0.24);
+}
+
+.set-fields {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.set-fields[hidden] {
+  display: none;
+}
+
+.set-field {
+  min-width: 0;
+}
+
+.set-field .set-label {
+  margin-bottom: 6px;
+}
+
+.set-input {
+  width: 100%;
+  height: 42px;
+  padding: 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  outline: none;
+  background: rgba(5, 7, 9, 0.5);
+  box-shadow: inset 0 1px 6px rgba(0, 0, 0, 0.26);
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text);
+  transition: border-color 0.16s ease, box-shadow 0.16s ease;
+}
+
+.set-input::placeholder {
+  color: var(--faint);
+  font-family: var(--sans);
+}
+
+.set-input:focus {
+  border-color: rgba(255, 255, 255, 0.24);
+  box-shadow: inset 0 1px 6px rgba(0, 0, 0, 0.26), 0 0 0 3px rgba(255, 255, 255, 0.035);
+}
+
+.set-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid rgba(111, 159, 198, 0.2);
+  border-radius: 5px;
+  background: rgba(111, 159, 198, 0.06);
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--blue-soft);
+}
+
+.set-note svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 1px;
+}
+
+.set-error {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--red-soft);
+}
+
+.set-actions {
+  margin-top: 16px;
+}
+
+.settings-modal .btn {
+  height: 42px;
+}
+
+.btn-ghost {
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text-soft);
+}
+
+.btn-ghost:hover {
+  border-color: rgba(255, 255, 255, 0.28);
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+}
+
 /* ---------- Toast and misc ------------------------------------------------ */
 
 .toast {
@@ -2320,6 +2547,10 @@ button {
 
   .fw-actions {
     gap: 8px;
+  }
+
+  .set-providers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
 

@@ -149,13 +149,34 @@
             <div class="desk-stage" id="deskStage">
               <div class="desk-backdrop" aria-hidden="true"><span class="desk-stamp">ACME_STOREFRONT</span></div>
 
+              <div class="desk-icons" id="deskIcons" role="group" aria-label="Desktop icons">
+                <button type="button" class="desk-icon" data-win="files" title="Open Files" aria-label="Open Files">
+                  <span class="desk-icon-tile" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
+                  <span class="desk-icon-label">Files</span>
+                </button>
+                <button type="button" class="desk-icon" data-win="editor" title="Open Editor" aria-label="Open Editor">
+                  <span class="desk-icon-tile" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="m9 8-4 4 4 4M15 8l4 4-4 4M13.5 5l-3 14"/></svg></span>
+                  <span class="desk-icon-label">Editor</span>
+                </button>
+                <button type="button" class="desk-icon" data-win="terminal" title="Open Terminal" aria-label="Open Terminal">
+                  <span class="desk-icon-tile" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg></span>
+                  <span class="desk-icon-label">Terminal</span>
+                </button>
+                <button type="button" class="desk-icon" data-win="preview" title="Open Browser Preview" aria-label="Open Preview">
+                  <span class="desk-icon-tile" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4M12 3.8c2.4 2.4 3.6 5.2 3.6 8.2s-1.2 5.8-3.6 8.2c-2.4-2.4-3.6-5.2-3.6-8.2s1.2-5.8 3.6-8.2Z"/></svg></span>
+                  <span class="desk-icon-label">Preview</span>
+                </button>
+              </div>
+
               <section class="desk-window files-window" id="winFiles" data-app="files" data-open="true" data-minimized="false" data-focused="false" aria-labelledby="filesTitle">
                 <header class="win-titlebar" data-drag="files">
                   <span class="win-app-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
                   <span class="win-app-name" id="filesTitle">Files</span>
+                  <span class="pane-label" id="filesLabel"></span>
                   <span class="win-meta" id="explorerCount">16 files</span>
                   <span class="win-btns">
                     <button type="button" class="wbtn" data-win="files" data-act="min" aria-label="Minimize Files" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="files" data-act="max" aria-label="Maximize Files" title="Maximize"><i aria-hidden="true"></i></button>
                     <button type="button" class="wbtn" data-win="files" data-act="close" aria-label="Close Files" title="Close"><i aria-hidden="true"></i></button>
                   </span>
                 </header>
@@ -170,6 +191,7 @@
                   <span class="win-meta" id="editorMeta">app.js · 15 lines</span>
                   <span class="win-btns">
                     <button type="button" class="wbtn" data-win="editor" data-act="min" aria-label="Minimize Editor" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="editor" data-act="max" aria-label="Maximize Editor" title="Maximize"><i aria-hidden="true"></i></button>
                     <button type="button" class="wbtn" data-win="editor" data-act="close" aria-label="Close Editor" title="Close"><i aria-hidden="true"></i></button>
                   </span>
                 </header>
@@ -185,6 +207,7 @@
                   <span class="win-meta">bash · mock</span>
                   <span class="win-btns">
                     <button type="button" class="wbtn" data-win="terminal" data-act="min" aria-label="Minimize Terminal" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="terminal" data-act="max" aria-label="Maximize Terminal" title="Maximize"><i aria-hidden="true"></i></button>
                     <button type="button" class="wbtn" data-win="terminal" data-act="close" aria-label="Close Terminal" title="Close"><i aria-hidden="true"></i></button>
                   </span>
                 </header>
@@ -192,11 +215,45 @@
                 <form class="term-form" id="termForm" autocomplete="off">
                   <label class="sr-only" for="termInput">Run a command in the mock workspace</label>
                   <span class="term-prompt" aria-hidden="true">$</span>
-                  <input class="term-input" id="termInput" name="command" type="text" maxlength="160" placeholder="Run a command… (ls, rm config.json)" spellcheck="false" autocapitalize="off" enterkeyhint="send">
+                  <input class="term-input" id="termInput" name="command" type="text" maxlength="160" placeholder="Command… (ls, mkdir, mv, cp, rm)" spellcheck="false" autocapitalize="off" enterkeyhint="send">
                   <button class="term-send" type="submit" aria-label="Run command" title="Run command">
                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M12 6l6 6-6 6"/></svg>
                   </button>
                 </form>
+              </section>
+
+              <section class="desk-window preview-window" id="winPreview" data-app="preview" data-open="false" data-minimized="false" data-maximized="false" data-focused="false" aria-labelledby="previewTitle">
+                <header class="win-titlebar" data-drag="preview">
+                  <span class="win-app-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4M12 3.8c2.4 2.4 3.6 5.2 3.6 8.2s-1.2 5.8-3.6 8.2c-2.4-2.4-3.6-5.2-3.6-8.2s1.2-5.8 3.6-8.2Z"/></svg></span>
+                  <span class="win-app-name" id="previewTitle">Preview</span>
+                  <span class="pane-label" id="previewLabel"></span>
+                  <span class="win-meta">browser</span>
+                  <span class="win-btns">
+                    <button type="button" class="wbtn" data-win="preview" data-act="min" aria-label="Minimize Preview" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="preview" data-act="max" aria-label="Maximize Preview" title="Maximize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="preview" data-act="close" aria-label="Close Preview" title="Close"><i aria-hidden="true"></i></button>
+                  </span>
+                </header>
+                <div class="preview-body">
+                  <div class="preview-bar">
+                    <span class="preview-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+                    <span class="preview-url" id="previewUrl">http://localhost:3000</span>
+                    <span class="preview-status" id="previewStatus" data-state="ok">200 · API http://localhost:3000</span>
+                  </div>
+                  <div class="preview-page" aria-label="Mock storefront preview">
+                    <div class="pv-header"><span class="pv-logo">ACME</span><span class="pv-nav">NEW · MEN · SALE</span><span class="pv-cart">CART (0)</span></div>
+                    <div class="pv-hero">
+                      <span class="pv-kicker">Storefront preview</span>
+                      <strong>New season.<br>Built to last.</strong>
+                      <span class="pv-cta">Shop the drop →</span>
+                    </div>
+                    <div class="pv-grid">
+                      <div class="pv-card"><span class="pv-thumb"></span><span class="pv-name">Field Jacket</span><span class="pv-price">$180</span></div>
+                      <div class="pv-card"><span class="pv-thumb"></span><span class="pv-name">Canvas Tote</span><span class="pv-price">$48</span></div>
+                      <div class="pv-card"><span class="pv-thumb"></span><span class="pv-name">Wool Cap</span><span class="pv-price">$32</span></div>
+                    </div>
+                  </div>
+                </div>
               </section>
             </div>
 
@@ -215,7 +272,12 @@
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
                   <span>Terminal</span>
                 </button>
+                <button type="button" class="task-btn" data-win="preview" data-open="false" data-running="false" data-active="false" aria-pressed="false" title="Open Preview">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.2"/><path d="M3.8 12h16.4M12 3.8c2.4 2.4 3.6 5.2 3.6 8.2s-1.2 5.8-3.6 8.2c-2.4-2.4-3.6-5.2-3.6-8.2s1.2-5.8 3.6-8.2Z"/></svg>
+                  <span>Preview</span>
+                </button>
               </div>
+              <span class="task-clock" id="taskClock" aria-label="Clock">00:00</span>
             </footer>
           </aside>
         </div>

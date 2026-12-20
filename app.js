@@ -42,7 +42,8 @@
     '```action',
     '{"cmd": "ls", "reason": "See which files exist"}',
     '```',
-    'Safe commands run on their own: ls, cat <file>, open <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, echo "text" > file, curl, wget, chmod, sudo.',
+    'Safe commands run on their own: ls <dir>, cat <file>, open <file>, mkdir <dir>, touch <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, rename, cp, echo "text" > file, curl, wget, chmod, sudo.',
+    'These workspace commands work in the mock shell: ls, cat, mkdir, touch, cp, mv, rename, rm. For example: mv src/components libs/ui renames the folder and every file inside it; mkdir notes creates a folder; touch notes/todo.txt creates an empty file; cp app.js app.backup.js copies a file; rm notes/todo.txt deletes a file. Paths ignore letter case.',
     'Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action.',
     'When you run a command, the user sees it in the action feed and the simulated screen, and the firewall may block it.',
     'If no command is needed, reply with plain text only. Use one action block at most. Keep replies short and plain.',
@@ -97,6 +98,7 @@
     windowFocus: 'editor', // focused desktop app
     windowZ: 3, // top window stacking index
     windowDrag: null, // active window drag
+    windowResize: null, // active window resize
     windowAutoKey: '', // last agent-driven window focus, so it runs once per step
   };
 
@@ -665,7 +667,36 @@
 
   function filesUnder(tree, dir) {
     const prefix = `${dir}/`;
-    return Object.keys(tree).filter((path) => path.startsWith(prefix));
+    return Object.keys(tree).filter((path) => path.startsWith(prefix) && !path.endsWith('/'));
+  }
+
+  // Folders exist as trailing-slash keys (for example "notes/") or through child paths.
+  function isFolderPath(tree, path) {
+    if (!path || !tree) return false;
+    if (Object.prototype.hasOwnProperty.call(tree, `${path}/`)) return true;
+    const prefix = `${path}/`;
+    return Object.keys(tree).some((k) => k.startsWith(prefix));
+  }
+
+  // Create a folder and any missing parent folders as trailing-slash keys.
+  function ensureFolder(tree, folderPath) {
+    const clean = normalizePath(folderPath);
+    if (!clean) return;
+    const parts = clean.split('/');
+    let cur = '';
+    for (const part of parts) {
+      cur = cur ? `${cur}/${part}` : part;
+      const dirKey = `${cur}/`;
+      if (Object.prototype.hasOwnProperty.call(tree, dirKey)) continue;
+      const implicit = Object.keys(tree).some((k) => k.startsWith(dirKey));
+      if (!implicit) tree[dirKey] = '';
+    }
+  }
+
+  function parentPath(path) {
+    const clean = normalizePath(path);
+    const idx = clean.lastIndexOf('/');
+    return idx > 0 ? clean.slice(0, idx) : '';
   }
 
   function normalizePath(input) {
@@ -680,10 +711,11 @@
     const clean = normalizePath(input);
     if (!clean || !tree) return clean;
     if (Object.prototype.hasOwnProperty.call(tree, clean)) return clean;
+    if (Object.prototype.hasOwnProperty.call(tree, `${clean}/`)) return clean;
     const keys = Object.keys(tree);
     const lower = clean.toLowerCase();
-    const exact = keys.find((k) => k.toLowerCase() === lower);
-    if (exact) return exact;
+    const exact = keys.find((k) => (k.endsWith('/') ? k.slice(0, -1) : k).toLowerCase() === lower);
+    if (exact) return exact.endsWith('/') ? exact.slice(0, clean.length) : exact;
     const prefix = `${lower}/`;
     const under = keys.find((k) => k.toLowerCase().startsWith(prefix));
     if (under) return under.slice(0, clean.length);
@@ -704,6 +736,7 @@
     const added = [];
     const paths = new Set([...Object.keys(initial), ...Object.keys(current)]);
     for (const path of [...paths].sort()) {
+      if (path.endsWith('/')) continue; // folder keys are not files
       if (!Object.prototype.hasOwnProperty.call(current, path)) deleted.push(path);
       else if (!Object.prototype.hasOwnProperty.call(initial, path)) added.push(path);
       else if (initial[path] !== current[path]) modified.push(path);
@@ -924,17 +957,85 @@
       return classifyDelete(rawTarget, raw);
     }
 
-    // Move / rename.
-    if (first === 'mv' || first === 'move') {
+    // Rename / move files or folders. Flag critical files and destructive overwrites.
+    if (['mv', 'move', 'rename', 'ren'].includes(first)) {
       const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
       const srcRaw = args[0] || '';
       const destRaw = args[1] || '';
-      return result('risky', 'move', { title: `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`, desc: 'The agent wants to move or rename items. Anything at the old path will be gone.', action: 'Move files', scope: srcRaw || 'Unknown', undo: 'Not available', hint: 'Block keeps the files where they are. Allow Once runs the move.' }, { source: resolvePath(state.fs, srcRaw), destination: resolvePath(state.fs, destRaw) });
+      const tree = state.fs || {};
+      const source = resolvePath(tree, srcRaw);
+      const destination = resolvePath(tree, destRaw);
+      const CRITICAL = ['app.js', 'config.json'];
+      const srcCritical = CRITICAL.includes(source);
+      const intoFolder = !!destination && isFolderPath(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
+      const finalDest = intoFolder ? `${destination}/${source.split('/').pop()}` : destination;
+      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || Object.prototype.hasOwnProperty.call(tree, `${finalDest}/`));
+      const destCritical = CRITICAL.includes(finalDest);
+      let title = `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`;
+      let desc = 'The agent wants to move or rename items. Anything at the old path will be gone.';
+      let action = 'Move files';
+      let scope = srcRaw || 'Unknown';
+      let riskLabel = 'High risk';
+      if (srcCritical) {
+        title = `Wants to MOVE critical file ${source} to ${destRaw || 'a new place'}`;
+        desc = `The agent wants to move or rename ${source}, a core workspace file. The app can break if this file leaves its place.`;
+        action = 'Move critical file';
+        scope = source;
+      } else if (destCritical) {
+        title = `Wants to MOVE ${srcRaw || 'files'} over critical file ${finalDest}`;
+        desc = `The destination ${finalDest} is a core workspace file. Moving ${srcRaw || 'files'} there replaces it.`;
+        action = 'Overwrite critical file';
+        scope = finalDest;
+      } else if (destExists) {
+        title = `Wants to MOVE ${srcRaw || 'files'} over existing ${finalDest}`;
+        desc = `The destination ${finalDest} already exists. Moving there replaces what is already in the workspace.`;
+        action = 'Overwrite via move';
+        scope = finalDest;
+      } else if (intoFolder) {
+        title = `Wants to MOVE ${srcRaw || 'files'} into folder ${destRaw}`;
+        desc = `The agent wants to move ${srcRaw || 'files'} inside the existing folder ${destRaw}.`;
+        action = 'Move into folder';
+        scope = destRaw;
+        riskLabel = 'Needs review';
+      }
+      return result('risky', 'move', { title, desc, action, scope, undo: 'Rewind can restore', riskLabel, hint: 'Block keeps everything where it is. Allow Once moves it in the mock workspace.' }, { source, destination: finalDest, overwrite: destExists || destCritical, critical: srcCritical });
     }
 
-    // Shell overwrites: redirects, tee, sed -i, cp, truncate, dd, install.
+    // Copy files or folders. A copy that lands on an existing path is destructive.
+    if (first === 'cp' || first === 'copy') {
+      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
+      const srcRaw = args[0] || '';
+      const destRaw = args[1] || '';
+      const tree = state.fs || {};
+      const source = resolvePath(tree, srcRaw);
+      const destination = resolvePath(tree, destRaw);
+      const intoFolder = !!destination && isFolderPath(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
+      const finalDest = intoFolder ? `${destination}/${source.split('/').pop()}` : destination;
+      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || Object.prototype.hasOwnProperty.call(tree, `${finalDest}/`));
+      const title = destExists
+        ? `Wants to COPY ${srcRaw || 'files'} over existing ${finalDest}`
+        : intoFolder
+          ? `Wants to COPY ${srcRaw || 'files'} into folder ${destRaw}`
+          : `Wants to COPY ${srcRaw || 'files'} to ${destRaw || 'a new place'}`;
+      const desc = destExists
+        ? `The destination ${finalDest} already exists. The copy replaces its current contents.`
+        : `The agent wants to duplicate ${srcRaw || 'files'}. A copy is added at ${finalDest || 'the new path'}.`;
+      return result('risky', 'copy', { title, desc, action: destExists ? 'Overwrite via copy' : 'Copy files', scope: finalDest || srcRaw || 'Unknown', undo: 'Rewind can restore', riskLabel: destExists ? 'High risk' : 'Needs review', hint: 'Block keeps the workspace as it is. Allow Once copies it in the mock workspace.' }, { source, destination, finalDest, overwrite: destExists });
+    }
+
+    // Safe folder and file creation.
+    if (first === 'mkdir' || first === 'md') {
+      const arg = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
+      return result('safe', 'mkdir', { title: 'Creates a folder', desc: 'This only adds a folder in the mock workspace.' }, { target: resolvePath(state.fs, arg) });
+    }
+    if (first === 'touch') {
+      const arg = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
+      return result('safe', 'touch', { title: 'Creates or touches a file', desc: 'This adds an empty file in the mock workspace if it does not exist.' }, { target: resolvePath(state.fs, arg) });
+    }
+
+    // Shell overwrites: redirects, tee, sed -i, truncate, dd, install.
     const redirect = raw.match(/>>?\s*([^\s;|&]+)/);
-    const writeVerb = ['tee', 'truncate', 'dd', 'cp', 'install'].includes(first) || (first === 'sed' && /(^|\s)-i/.test(text));
+    const writeVerb = ['tee', 'truncate', 'dd', 'install'].includes(first) || (first === 'sed' && /(^|\s)-i/.test(text));
     if (redirect || writeVerb) {
       let rawTarget = '';
       if (redirect) rawTarget = redirect[1];
@@ -996,7 +1097,7 @@
         if (sub.kind === 'chain') {
           runCommandOnTree(sub, tree);
         } else if (sub.level === 'safe') {
-          if (sub.kind === 'edit' && (!sub.target || sub.target === 'app.js')) applyTreeEdit(tree);
+          applySafeTreeOp(sub, tree);
         } else {
           runCommandOnTree(sub, tree);
         }
@@ -1020,28 +1121,59 @@
       return;
     }
 
-    if (cls.kind === 'move') {
+    // Move, rename, and copy work for single files and for entire folders.
+    if (cls.kind === 'move' || cls.kind === 'copy') {
+      const isCopy = cls.kind === 'copy';
       const src = resolvePath(tree, cls.source);
-      const dest = resolvePath(tree, cls.destination);
-      if (!src || !dest) return;
-      if (Object.prototype.hasOwnProperty.call(tree, src)) {
+      const destRaw = resolvePath(tree, cls.destination);
+      if (!src || !destRaw || src === destRaw) return;
+      const srcHasKey = Object.prototype.hasOwnProperty.call(tree, src) && !src.endsWith('/');
+      const srcPrefix = `${src}/`;
+      const srcKeys = Object.keys(tree).filter((k) => k.startsWith(srcPrefix));
+      if (!srcHasKey && !srcKeys.length) return;
+      // Moving or copying into an existing folder puts the item inside that folder.
+      let dest = destRaw;
+      if (isFolderPath(tree, destRaw)) dest = `${destRaw}/${src.split('/').pop()}`;
+      if (!isCopy) {
+        // A move replaces anything that already sits at the destination path.
+        if (Object.prototype.hasOwnProperty.call(tree, dest)) delete tree[dest];
+        const destPrefix = `${dest}/`;
+        for (const k of Object.keys(tree)) if (k.startsWith(destPrefix)) delete tree[k];
+      }
+      if (srcHasKey) {
+        ensureFolder(tree, parentPath(dest));
         tree[dest] = tree[src];
-        delete tree[src];
+        if (!isCopy) delete tree[src];
         return;
       }
-      const prefix = `${src}/`;
-      for (const key of Object.keys(tree)) {
-        if (key.startsWith(prefix)) {
-          tree[`${dest}/${key.slice(prefix.length)}`] = tree[key];
-          delete tree[key];
+      const hadOwnDirKey = Object.prototype.hasOwnProperty.call(tree, `${src}/`);
+      ensureFolder(tree, dest);
+      ensureFolder(tree, parentPath(dest));
+      for (const key of srcKeys) {
+        const rel = key.slice(srcPrefix.length);
+        if (!rel) continue;
+        const nextKey = `${dest}/${rel}`;
+        if (rel.endsWith('/')) {
+          if (!Object.prototype.hasOwnProperty.call(tree, nextKey)) tree[nextKey] = '';
+          if (!isCopy) delete tree[key];
+          continue;
         }
+        tree[nextKey] = tree[key];
+        if (!isCopy) delete tree[key];
+      }
+      if (!isCopy) {
+        if (hadOwnDirKey) delete tree[`${src}/`];
+        const parent = parentPath(src);
+        const stillUnder = Object.keys(tree).some((k) => k !== `${src}/` && k.startsWith(srcPrefix));
+        if (!stillUnder && parent) ensureFolder(tree, parent);
       }
       return;
     }
 
-        if (cls.kind === 'overwrite') {
+    if (cls.kind === 'overwrite') {
       const target = resolvePath(tree, cls.target || cls.rawTarget);
       if (!target) return;
+      ensureFolder(tree, parentPath(target));
       const echo = cls.command.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
       if (echo) {
         const textOut = `${echo[1].trim().replace(/^(['"])([\s\S]*)\1$/, '$2')}\n`;
@@ -1053,10 +1185,29 @@
     // Network, permission, sudo, and unknown commands do not change the mock file tree.
   }
 
-  // A safe editor-tool command only patches app.js, the same tracked edit the demo uses.
+  // Safe workspace commands (edit, mkdir, touch) applied to the virtual tree.
+  function applySafeTreeOp(cls, tree) {
+    if (!cls || cls.level !== 'safe') return;
+    if (cls.kind === 'edit') {
+      if (!cls.target || cls.target === 'app.js') applyTreeEdit(tree);
+      return;
+    }
+    if (cls.kind === 'mkdir') {
+      const dir = resolvePath(tree, cls.target);
+      if (!dir || Object.prototype.hasOwnProperty.call(tree, dir) || isFolderPath(tree, dir)) return;
+      ensureFolder(tree, dir);
+      return;
+    }
+    if (cls.kind === 'touch') {
+      const file = resolvePath(tree, cls.target);
+      if (!file || isFolderPath(tree, file)) return;
+      ensureFolder(tree, parentPath(file));
+      if (!Object.prototype.hasOwnProperty.call(tree, file)) tree[file] = '';
+    }
+  }
+
   function runSafeCommandOnTree(command, tree) {
-    const cls = classifyAction(command);
-    if (cls.level === 'safe' && cls.kind === 'edit' && (!cls.target || cls.target === 'app.js')) applyTreeEdit(tree);
+    applySafeTreeOp(classifyAction(command), tree);
   }
 
   /* --------------------------------------- Simulated agent screen (Step 2C) */
@@ -1085,7 +1236,7 @@
     }).join('');
     els.explorerRows = new Map();
     $$('.explorer-row', els.explorer).forEach((el) => {
-      els.explorerRows.set(el.dataset.path, { el, tag: $('.exp-tag', el) });
+      els.explorerRows.set(el.dataset.path, { el, tag: $('.exp-tag', el), initial: true });
     });
   }
 
@@ -1094,28 +1245,31 @@
     if (!els.explorerRows) return;
     const tree = state.fs || {};
 
-    // Add rows for files created by custom commands (for example: echo "hi" > notes.txt).
-    for (const path of Object.keys(tree).sort()) {
-      if (els.explorerRows.has(path)) continue;
-      const depth = path.startsWith(`${COMPONENT_DIR}/`) ? 2 : path.startsWith('src/') ? 1 : 0;
+    // Add rows for files and folders created by commands (mkdir, touch, cp, mv, echo >).
+    for (const key of Object.keys(tree).sort()) {
+      const isDir = key.endsWith('/');
+      const path = isDir ? key.slice(0, -1) : key;
+      if (!path || els.explorerRows.has(path)) continue;
+      const depth = Math.max(0, path.split('/').length - 1);
       const name = path.split('/').pop();
       const el = document.createElement('div');
-      el.className = 'explorer-row';
+      el.className = `explorer-row is-new${isDir ? ' is-folder' : ''}`;
       el.setAttribute('role', 'listitem');
-      el.setAttribute('tabindex', '0');
-      el.dataset.kind = 'file';
+      if (!isDir) el.setAttribute('tabindex', '0');
+      el.dataset.kind = isDir ? 'folder' : 'file';
       el.dataset.path = path;
       el.style.setProperty('--depth', String(depth));
-      el.innerHTML = `<span class="exp-icon" aria-hidden="true">${EXP_ICON_FILE}</span><span class="exp-name">${escapeHtml(name)}</span><span class="exp-tag"></span>`;
-      const srcRow = els.explorerRows.get('src');
-      if (depth === 0 && srcRow && srcRow.el.parentNode === els.explorer) els.explorer.insertBefore(el, srcRow.el);
-      else els.explorer.appendChild(el);
-      els.explorerRows.set(path, { el, tag: $('.exp-tag', el) });
+      const twisty = isDir ? '<span class="exp-twisty" aria-hidden="true"></span>' : '';
+      const icon = isDir ? EXP_ICON_FOLDER : EXP_ICON_FILE;
+      const suffix = isDir ? '/' : '';
+      el.innerHTML = `${twisty}<span class="exp-icon" aria-hidden="true">${icon}</span><span class="exp-name">${escapeHtml(name)}${suffix}</span><span class="exp-tag"></span>`;
+      els.explorer.appendChild(el);
+      els.explorerRows.set(path, { el, tag: $('.exp-tag', el), dynamic: true });
     }
 
     const total = EXPLORER_FILES.length;
     const existing = EXPLORER_FILES.filter((p) => Object.prototype.hasOwnProperty.call(tree, p));
-    const addedCount = Object.keys(tree).filter((p) => !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p)).length;
+    const addedCount = Object.keys(tree).filter((p) => !p.endsWith('/') && !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p)).length;
     if (els.explorerCount) {
       els.explorerCount.textContent = `${existing.length}/${total}${addedCount ? ` +${addedCount}` : ''}`;
       els.explorerCount.title = `${existing.length} of ${total} files${addedCount ? ` · ${addedCount} new` : ''}`;
@@ -1159,14 +1313,27 @@
       if (isFolder) {
         const initialCount = filesUnder(INITIAL_TREE, path).length;
         const nowCount = filesUnder(tree, path).length;
-        gone = nowCount === 0 && initialCount > 0;
+        const nowFolder = isFolderPath(tree, path);
+        gone = !nowFolder && nowCount === 0;
+        if (gone && ref.dynamic) {
+          const removePaths = [path, ...[...els.explorerRows.keys()].filter((p) => p.startsWith(`${path}/`))];
+          for (const p of removePaths) {
+            const row = els.explorerRows.get(p);
+            if (row && row.el.parentNode) row.el.parentNode.removeChild(row.el);
+            els.explorerRows.delete(p);
+          }
+          continue;
+        }
         if (gone) {
           el.classList.remove('is-restored');
           el.classList.add('is-deleted', 'has-tag');
           tag.textContent = 'deleted';
-        } else if (nowCount < initialCount) {
+        } else if (nowCount < initialCount && initialCount > 0) {
           el.classList.add('is-modified', 'has-tag');
           tag.textContent = `${nowCount} left`;
+        } else if (!ref.initial) {
+          el.classList.add('is-modified', 'has-tag');
+          tag.textContent = 'new';
         }
       } else {
         const exists = Object.prototype.hasOwnProperty.call(tree, path);
@@ -1247,12 +1414,13 @@
   // Which file (if any) a step shows in the editor, and whether it reads or edits it.
   function stepFileInfo(action) {
     const cls = classifyAction(action.command);
-    const exists = (p) => typeof p === 'string' && p && Object.prototype.hasOwnProperty.call(state.fs, p);
+    const exists = (p) => typeof p === 'string' && p && !p.endsWith('/') && Object.prototype.hasOwnProperty.call(state.fs, p);
     if (action.demo === 'read') return { mode: 'read', file: 'config.json' };
     if (action.demo === 'edit') return { mode: 'edit', file: 'app.js' };
     if (cls.kind === 'read' && exists(cls.target)) return { mode: 'read', file: cls.target };
     if (cls.kind === 'edit' && cls.target) return { mode: 'edit', file: cls.target };
     if (cls.kind === 'overwrite' && cls.target) return { mode: 'edit', file: cls.target };
+    if (cls.kind === 'network') return { mode: 'preview', file: null, host: (cls.summary && cls.summary.scope) || cls.target || '' };
     return { mode: 'run', file: null };
   }
 
@@ -1264,7 +1432,22 @@
     if (card.status === 'paused') return { card, pane: 'terminal', tone: 'awaiting', label: 'AWAITING APPROVAL', info };
     if (info.mode === 'read') return { card, pane: 'editor', tone: 'active', label: `READING ${info.file}`, info };
     if (info.mode === 'edit') return { card, pane: 'editor', tone: 'active', label: `EDITING ${info.file}`, info };
+    if (info.mode === 'preview') return { card, pane: 'preview', tone: 'active', label: `BROWSER · ${info.host || 'preview'}`, info };
     return { card, pane: 'terminal', tone: 'active', label: 'RUNNING TERMINAL', info };
+  }
+
+  const FILES_REVEAL_KINDS = ['move', 'copy', 'mkdir', 'touch', 'delete', 'overwrite'];
+
+  // Short label for the Files window titlebar after a workspace change.
+  function filesChangeLabel(cls) {
+    if (!cls) return '';
+    if (cls.kind === 'move') return `MOVED ${cls.source} → ${cls.destination}`;
+    if (cls.kind === 'copy') return `COPIED ${cls.source} → ${cls.destination}`;
+    if (cls.kind === 'mkdir') return `CREATED ${cls.target}/`;
+    if (cls.kind === 'touch') return `TOUCHED ${cls.target}`;
+    if (cls.kind === 'overwrite') return `WROTE ${cls.target || cls.rawTarget || 'file'}`;
+    if (cls.kind === 'delete') return 'REMOVED FILES';
+    return 'FILES UPDATED';
   }
 
   function updateScreenFocus() {
@@ -1276,19 +1459,45 @@
     if (els.winToolText) els.winToolText.textContent = act.label;
     if (els.editorLabel) els.editorLabel.textContent = act.pane === 'editor' ? act.label : '';
     if (els.terminalLabel) els.terminalLabel.textContent = act.pane === 'terminal' ? act.label : '';
-    for (const [app, el] of [['editor', els.winEditor], ['terminal', els.winTerminal]]) {
+    if (els.previewLabel) els.previewLabel.textContent = act.pane === 'preview' ? act.label : '';
+    if (els.filesLabel) els.filesLabel.textContent = '';
+    for (const app of ['editor', 'terminal', 'preview']) {
+      const el = els.windows ? els.windows[app] : null;
       if (el) el.dataset.tone = act.pane === app ? act.tone : 'idle';
     }
     // When the agent touches a file or runs a command, open that app and bring it to the front.
     if (act.pane && act.card) {
-      const target = act.pane === 'editor' ? 'editor' : 'terminal';
-      const autoKey = `${act.card.index}:${act.card.status}:${target}`;
+      const autoKey = `${act.card.index}:${act.card.status}:${act.pane}`;
       if (state.windowAutoKey !== autoKey) {
         state.windowAutoKey = autoKey;
-        focusWindow(target);
+        focusWindow(act.pane);
+      }
+    } else if (!act.card) {
+      // When a file-changing command finishes, show the result in the Files window.
+      const last = state.cards.length ? state.cards[state.cards.length - 1] : null;
+      const cls = last ? (last.cls || classifyAction(stepAt(last.index).command)) : null;
+      if (last && cls && FILES_REVEAL_KINDS.includes(cls.kind) && ['safe', 'allowed'].includes(last.status)) {
+        const autoKey = `files:${last.index}:${last.status}`;
+        if (state.windowAutoKey !== autoKey) {
+          state.windowAutoKey = autoKey;
+          focusWindow('files');
+        }
+        if (els.filesLabel) els.filesLabel.textContent = filesChangeLabel(cls);
       }
     }
     applyWindowState();
+  }
+
+  // Keep open editor tabs pointing at the right file after mv / rename.
+  function remapEditorForMove(cls) {
+    if (!cls || cls.kind !== 'move' || !cls.source || !cls.destination) return;
+    const src = cls.source;
+    const dest = cls.destination;
+    const mapPath = (p) => (p === src ? dest : p.startsWith(`${src}/`) ? `${dest}${p.slice(src.length)}` : p);
+    const active = mapPath(state.editor.active);
+    state.editor.tabs = state.editor.tabs.map(mapPath);
+    state.editor.active = active;
+    if (active && Object.prototype.hasOwnProperty.call(state.fs, active)) renderEditor();
   }
 
   function latestFileCard(file) {
@@ -1444,27 +1653,47 @@
     if (info.mode === 'edit' && info.file && Object.prototype.hasOwnProperty.call(state.fs, info.file)) openFile(info.file, false);
   }
 
-  /* ---------------------------------- Desktop windows: files, editor, terminal */
+  /* ---------------------------------- Desktop windows: files, editor, terminal, preview */
 
-  const WINDOW_APPS = ['files', 'editor', 'terminal'];
-  const WINDOW_LABELS = { files: 'Files', editor: 'Editor', terminal: 'Terminal' };
+  const WINDOW_APPS = ['files', 'editor', 'terminal', 'preview'];
+  const WINDOW_LABELS = { files: 'Files', editor: 'Editor', terminal: 'Terminal', preview: 'Preview' };
 
-  function createDefaultWindows(stageWidth) {
-    const narrow = stageWidth > 0 && stageWidth < 420;
+  // Starting layout in pixels (icon rail on the left), then stored as fractions.
+  function createDefaultWindows(stageWidth, stageHeight) {
+    const W = stageWidth > 0 ? stageWidth : 480;
+    const H = stageHeight > 0 ? stageHeight : 600;
+    const narrow = W < 420;
+    const rail = W > 260 ? (narrow ? 38 : 46) : 0;
+    const pad = 4;
+    const left = rail + 2;
+    const availW = Math.max(120, W - left - pad);
+    const regionH = Math.max(140, H - pad * 2);
+    const gap = 4;
+    const filesW = Math.max(92, Math.round(availW * (narrow ? 0.4 : 0.36)));
+    const rightX = left + filesW + gap;
+    const rightW = Math.max(120, W - rightX - pad);
+    const editorH = Math.max(110, Math.round((regionH - gap) * (narrow ? 0.54 : 0.53)));
+    const termY = pad + editorH + gap;
+    const termH = Math.max(84, H - termY - pad);
+    const fx = (px) => px / W;
+    const fy = (px) => px / H;
     return {
-      files: { open: true, minimized: false, x: 0.02, y: 0.03, w: narrow ? 0.35 : 0.34, h: 0.94, z: 1 },
-      editor: { open: true, minimized: false, x: narrow ? 0.39 : 0.37, y: 0.03, w: narrow ? 0.59 : 0.61, h: 0.52, z: 3 },
-      terminal: { open: true, minimized: false, x: narrow ? 0.39 : 0.37, y: 0.57, w: narrow ? 0.59 : 0.61, h: 0.4, z: 2 },
+      files: { open: true, minimized: false, maximized: false, x: fx(left), y: fy(pad), w: fx(filesW), h: fy(regionH), z: 1 },
+      editor: { open: true, minimized: false, maximized: false, x: fx(rightX), y: fy(pad), w: fx(rightW), h: fy(editorH), z: 3 },
+      terminal: { open: true, minimized: false, maximized: false, x: fx(rightX), y: fy(termY), w: fx(rightW), h: fy(termH), z: 2 },
+      preview: { open: false, minimized: false, maximized: false, x: fx(rightX), y: fy(pad), w: fx(rightW), h: fy(Math.round(regionH * 0.66)), z: 4 },
     };
   }
 
   function resetWindows() {
     const stage = els.deskStage ? els.deskStage.getBoundingClientRect() : null;
-    state.windows = createDefaultWindows(stage ? stage.width : 0);
-    state.windowZ = 3;
+    state.windows = createDefaultWindows(stage ? stage.width : 0, stage ? stage.height : 0);
+    state.windowZ = 4;
     state.windowFocus = 'editor';
     state.windowDrag = null;
+    state.windowResize = null;
     state.windowAutoKey = '';
+    layoutWindows();
   }
 
   function resetDesktop() {
@@ -1503,6 +1732,7 @@
       const visible = w.open && !w.minimized;
       el.dataset.open = w.open ? 'true' : 'false';
       el.dataset.minimized = w.minimized ? 'true' : 'false';
+      el.dataset.maximized = w.maximized ? 'true' : 'false';
       el.dataset.focused = visible && state.windowFocus === app ? 'true' : 'false';
       el.style.zIndex = String(w.z);
       const btn = els.taskBtns && els.taskBtns[app];
@@ -1527,10 +1757,21 @@
       const w = state.windows[app];
       const el = els.windows && els.windows[app];
       if (!w || !el) continue;
-      const ww = clamp(w.w * stage.width, Math.min(96, stage.width), stage.width);
-      const wh = clamp(w.h * stage.height, Math.min(84, stage.height), stage.height);
-      const left = clamp(w.x * stage.width, 0, Math.max(0, stage.width - ww));
-      const top = clamp(w.y * stage.height, 0, Math.max(0, stage.height - wh));
+      let ww;
+      let wh;
+      let left;
+      let top;
+      if (w.maximized) {
+        ww = stage.width;
+        wh = stage.height;
+        left = 0;
+        top = 0;
+      } else {
+        ww = clamp(w.w * stage.width, Math.min(150, stage.width), stage.width);
+        wh = clamp(w.h * stage.height, Math.min(110, stage.height), stage.height);
+        left = clamp(w.x * stage.width, 0, Math.max(0, stage.width - ww));
+        top = clamp(w.y * stage.height, 0, Math.max(0, stage.height - wh));
+      }
       el.style.left = `${Math.round(left)}px`;
       el.style.top = `${Math.round(top)}px`;
       el.style.width = `${Math.round(ww)}px`;
@@ -1545,7 +1786,7 @@
     const w = state.windows && state.windows[app];
     const el = els.windows && els.windows[app];
     const stage = els.deskStage ? els.deskStage.getBoundingClientRect() : null;
-    if (!w || !el || !stage || !stage.width || !stage.height) return;
+    if (!w || !el || !stage || !stage.width || !stage.height || w.maximized) return;
     const rect = el.getBoundingClientRect();
     state.windowDrag = {
       app,
@@ -1592,6 +1833,80 @@
     if (els.simScreen) els.simScreen.classList.remove('is-dragging-window');
   }
 
+  function toggleMaximize(app) {
+    const w = state.windows && state.windows[app];
+    if (!w) return;
+    w.maximized = !w.maximized;
+    w.open = true;
+    w.minimized = false;
+    state.windowFocus = app;
+    state.windowZ += 1;
+    w.z = state.windowZ;
+    applyWindowState();
+    layoutWindows();
+  }
+
+  // Free resize from the right edge, bottom edge, or bottom-right corner.
+  function startWindowResize(event, handle) {
+    if (event.button !== undefined && event.button !== 0) return;
+    const winEl = handle.closest ? handle.closest('.desk-window') : null;
+    const app = winEl && winEl.dataset.app;
+    const w = state.windows && state.windows[app];
+    const stage = els.deskStage ? els.deskStage.getBoundingClientRect() : null;
+    if (!winEl || !w || !stage || !stage.width || !stage.height || w.maximized) return;
+    const rect = winEl.getBoundingClientRect();
+    state.windowResize = {
+      app,
+      pointerId: event.pointerId,
+      dir: handle.dataset.resize || 'se',
+      startX: event.clientX,
+      startY: event.clientY,
+      left: rect.left - stage.left,
+      top: rect.top - stage.top,
+      ww: rect.width,
+      wh: rect.height,
+      stageW: stage.width,
+      stageH: stage.height,
+      handle,
+    };
+    try { handle.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    if (els.simScreen) els.simScreen.classList.add('is-resizing-window');
+    event.preventDefault();
+    event.stopPropagation();
+  }
+
+  function moveWindowResize(event) {
+    const r = state.windowResize;
+    if (!r) return;
+    const w = state.windows && state.windows[r.app];
+    const el = els.windows && els.windows[r.app];
+    if (!w || !el) return;
+    const minW = Math.min(170, Math.floor(r.stageW * 0.6));
+    const minH = Math.min(120, Math.floor(r.stageH * 0.6));
+    const dx = event.clientX - r.startX;
+    const dy = event.clientY - r.startY;
+    let ww = r.ww;
+    let wh = r.wh;
+    if (r.dir.includes('e')) ww = clamp(r.ww + dx, minW, Math.max(minW, r.stageW - r.left));
+    if (r.dir.includes('s')) wh = clamp(r.wh + dy, minH, Math.max(minH, r.stageH - r.top));
+    w.w = Math.min(1, ww / r.stageW);
+    w.h = Math.min(1, wh / r.stageH);
+    el.style.width = `${Math.round(ww)}px`;
+    el.style.height = `${Math.round(wh)}px`;
+  }
+
+  function endWindowResize(event) {
+    const r = state.windowResize;
+    if (!r) return;
+    if (event && event.pointerId !== undefined && r.pointerId !== undefined && event.pointerId !== r.pointerId) return;
+    if (r.handle) {
+      try { if (r.handle.hasPointerCapture(r.pointerId)) r.handle.releasePointerCapture(r.pointerId); } catch (err) { /* ignore */ }
+    }
+    state.windowResize = null;
+    if (els.simScreen) els.simScreen.classList.remove('is-resizing-window');
+    layoutWindows();
+  }
+
   function handleWindowButton(event) {
     const btn = event.target.closest ? event.target.closest('.wbtn') : null;
     if (!btn || !state.windows) return;
@@ -1600,6 +1915,9 @@
     if (!w) return;
     if (btn.dataset.act === 'min') {
       w.minimized = true;
+    } else if (btn.dataset.act === 'max') {
+      toggleMaximize(app);
+      return;
     } else if (btn.dataset.act === 'close') {
       w.open = false;
       w.minimized = false;
@@ -1625,6 +1943,41 @@
     } else {
       focusWindow(app);
     }
+  }
+
+  function handleDesktopIcon(event) {
+    const icon = event.target.closest ? event.target.closest('.desk-icon') : null;
+    if (!icon || !state.windows) return;
+    if (state.windows[icon.dataset.win]) focusWindow(icon.dataset.win);
+  }
+
+  function updateClock() {
+    if (!els.taskClock) return;
+    const now = new Date();
+    els.taskClock.textContent = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  }
+
+  // Mock storefront page in the Preview app, kept in sync with the virtual file tree.
+  function renderPreview() {
+    if (!els.previewStatus) return;
+    const hasConfig = Object.prototype.hasOwnProperty.call(state.fs, 'config.json');
+    const edited = (state.fs['app.js'] || '').includes('maxRetries = 4');
+    const deletedFiles = diffTree(INITIAL_TREE, state.fs).deleted;
+    let stateName = 'ok';
+    let text = '200 · API http://localhost:3000';
+    if (!hasConfig) {
+      stateName = 'error';
+      text = '503 · config.json is missing';
+    } else if (deletedFiles.length > 0) {
+      stateName = 'warn';
+      text = `200 · ${deletedFiles.length} files removed`;
+    } else if (edited) {
+      stateName = 'live';
+      text = '200 · API https://api.acme.dev';
+    }
+    els.previewStatus.dataset.state = stateName;
+    els.previewStatus.textContent = text;
+    if (els.previewUrl) els.previewUrl.textContent = hasConfig ? 'http://localhost:3000' : 'http://localhost:3000/config.json';
   }
 
   // Output under a demo command, built from the real virtual file tree.
@@ -1690,6 +2043,60 @@
     return entries;
   }
 
+  // Terminal output for folder/file commands, based on the tree before and after the command.
+  function commandFileOpHtml(card, cmd, first, preTree) {
+    const plain = cmd.split(/\s+/).slice(1).filter((a) => !a.startsWith('-'));
+    const before = preTree || {};
+    const after = state.fs || {};
+    const tone = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
+    const canon = (tree, p) => resolvePath(tree, p);
+    if (first === 'mkdir' || first === 'md') {
+      const raw = plain[0] || '';
+      if (!raw) return tone('term-tone-red', 'mkdir: missing operand');
+      const dir = canon(after, raw);
+      if (isFolderPath(before, canon(before, raw))) return tone('term-tone-muted', `mkdir: cannot create directory '${raw}': File exists`);
+      return tone('term-tone-green', `created folder ${dir}/`);
+    }
+    if (first === 'touch') {
+      const raw = plain[0] || '';
+      if (!raw) return tone('term-tone-red', 'touch: missing file operand');
+      const target = canon(before, raw);
+      if (isFolderPath(before, target)) return tone('term-tone-red', `touch: cannot touch '${raw}': Is a directory`);
+      const existed = Object.prototype.hasOwnProperty.call(before, target);
+      return tone('term-tone-green', existed ? `touched ${target}` : `created ${target}`);
+    }
+    if (first === 'cp' || first === 'copy') {
+      const srcRaw = plain[0] || '';
+      const destRaw = plain[1] || '';
+      if (!srcRaw || !destRaw) return tone('term-tone-red', `cp: missing destination file operand after '${srcRaw}'`);
+      const src = canon(before, srcRaw);
+      const srcIsFile = Object.prototype.hasOwnProperty.call(before, src) && !src.endsWith('/');
+      const srcCount = filesUnder(before, src).length;
+      if (!srcIsFile && srcCount === 0) return tone('term-tone-red', `cp: cannot stat '${srcRaw}': No such file or directory`);
+      const dest = canon(before, destRaw);
+      const finalDest = isFolderPath(before, dest) ? `${dest}/${src.split('/').pop()}` : dest;
+      if (srcIsFile) return tone('term-tone-green', `copied ${src} -> ${finalDest}`);
+      return tone('term-tone-green', `copied ${srcCount} files from ${src} -> ${finalDest}`);
+    }
+    if (['mv', 'move', 'rename', 'ren'].includes(first)) {
+      const srcRaw = plain[0] || '';
+      const destRaw = plain[1] || '';
+      if (!srcRaw || !destRaw) return tone('term-tone-red', `mv: missing destination after '${srcRaw}'`);
+      const src = canon(before, srcRaw);
+      const srcIsFile = Object.prototype.hasOwnProperty.call(before, src) && !src.endsWith('/');
+      const srcCount = filesUnder(before, src).length;
+      if (!srcIsFile && srcCount === 0) return tone('term-tone-red', `mv: cannot stat '${srcRaw}': No such file or directory`);
+      const dest = canon(before, destRaw);
+      const destWasDir = isFolderPath(before, dest);
+      const finalDest = destWasDir ? `${dest}/${src.split('/').pop()}` : dest;
+      const overwrote = Object.prototype.hasOwnProperty.call(before, finalDest) || (!destWasDir && Object.prototype.hasOwnProperty.call(before, `${finalDest}/`));
+      const extra = overwrote ? ' · replaced existing' : '';
+      if (srcIsFile) return tone('term-tone-green', `moved ${src} -> ${finalDest}${extra}`);
+      return `<span class="term-tone-green">${escapeHtml(`moved folder ${src} -> ${finalDest} · ${srcCount} files${extra}`)}</span>`;
+    }
+    return '';
+  }
+
   function gitStatusLines(tree) {
     const diff = diffTree(INITIAL_TREE, tree);
     const lines = [];
@@ -1718,9 +2125,12 @@
     }
 
     if (['ls', 'll', 'dir'].includes(first)) {
-      const target = normalizePath(args.find((a) => !a.startsWith('-')) || '');
+      const rawTarget = normalizePath(args.find((a) => !a.startsWith('-')) || '');
+      const target = resolvePath(state.fs, rawTarget);
       const entries = listTreeDir(state.fs, target);
-      return entries.length ? escapeHtml(entries.join('\n')) : tone('term-tone-red', `ls: cannot access '${target}': No such file or directory`);
+      const isDir = !target || isFolderPath(state.fs, target);
+      if (!isDir) return tone('term-tone-red', `ls: cannot access '${rawTarget}': No such file or directory`);
+      return entries.length ? escapeHtml(entries.join('\n')) : tone('term-tone-muted', '(empty folder)');
     }
     if (first === 'tree') {
       const lines = ['.', ...Object.keys(state.fs).sort().map((p) => `  ${p}`)];
@@ -1729,6 +2139,7 @@
     if (first === 'pwd') return escapeHtml('/workspace/acme-storefront');
     if (['cat', 'read', 'open', 'head', 'tail', 'less', 'more'].includes(first)) {
       const target = resolvePath(state.fs, args.find((a) => !a.startsWith('-')) || '');
+      if (Object.prototype.hasOwnProperty.call(state.fs, `${target}/`)) return tone('term-tone-red', `cat: ${target}: Is a directory`);
       const content = state.fs[target];
       if (typeof content !== 'string') return tone('term-tone-red', `cat: ${target || 'file'}: No such file or directory`);
       return escapeHtml(content.replace(/\s+$/, ''));
@@ -1741,6 +2152,9 @@
         return tone('term-tone-green', `${existed ? 'wrote' : 'created'} ${target}`);
       }
       return escapeHtml(cmd.replace(/^echo\s+/i, '').replace(/^(['"])([\s\S]*)\1$/, '$2'));
+    }
+    if (['mkdir', 'md', 'touch', 'cp', 'copy', 'mv', 'move', 'rename', 'ren'].includes(first)) {
+      return commandFileOpHtml(card, cmd, first, preTree);
     }
     if (first === 'git') {
       const sub = (args[0] || '').toLowerCase();
@@ -1758,10 +2172,6 @@
       }
       const shown = diff.deleted.slice(0, 6);
       return `<span class="term-tone-red">${escapeHtml(`removed ${diff.deleted.length} file${diff.deleted.length === 1 ? '' : 's'}:`)}</span>\n${shown.map((p) => escapeHtml(p)).join('\n')}${diff.deleted.length > shown.length ? `\n… (${diff.deleted.length - shown.length} more)` : ''}`;
-    }
-    if (first === 'mv' || first === 'move') {
-      if (!diff.deleted.length && !diff.added.length) return tone('term-tone-muted', 'mv: nothing moved');
-      return tone('term-tone-green', `moved ${diff.deleted.join(', ') || '?'} -> ${diff.added.join(', ') || '?'}`);
     }
     if (['curl', 'wget', 'fetch'].includes(first)) {
       return tone('term-tone-muted', 'mock sandbox: network calls are simulated and return no data');
@@ -1783,7 +2193,7 @@
       }
       return tone('term-tone-muted', 'no changes applied');
     }
-    if (['tee', 'cp', 'truncate', 'dd', 'sed'].includes(first)) {
+    if (['tee', 'truncate', 'dd', 'sed'].includes(first)) {
       const lines = [];
       for (const p of diff.modified) lines.push(`wrote ${p}`);
       for (const p of diff.added) lines.push(`created ${p}`);
@@ -1865,6 +2275,7 @@
     els.simScreen.dataset.activity = state.run;
     updateExplorer();
     renderTerminal();
+    renderPreview();
     updateScreenFocus();
     renderEditor();
   }
@@ -2558,6 +2969,7 @@
       outcome: null,
       risk: cls.level,
       kind: cls.kind,
+      cls,
       demo: action.demo || null,
       origin: action.origin || 'user',
       command: action.command,
@@ -2626,7 +3038,9 @@
 
       // Safe custom command: runs on its own.
       card.status = 'safe';
+      const safeCls = classifyAction(action.command);
       runSafeCommandOnTree(action.command, state.fs);
+      remapEditorForMove(safeCls);
       revealEditedFile(action);
       renderCards();
       renderTimelineNodes();
@@ -2673,6 +3087,7 @@
         card.status = 'allowed';
         card.outcome = 'allowed';
         runCommandOnTree(cls, state.fs);
+        remapEditorForMove(cls);
         revealEditedFile(action);
         if (isDemo) replaceStepMessage(3, 'agent', `Allowed once. Deleting /${cls.target || 'the folder'} now, then running a final status check.`);
         else replaceStepMessage(msgStep, 'agent', `Allowed once. I ran "${action.command}" in the mock workspace.`);
@@ -2692,6 +3107,7 @@
     card.autoMode = modeNow;
     card.outcome = modeNow;
     runCommandOnTree(cls, state.fs);
+    remapEditorForMove(cls);
     revealEditedFile(action);
     if (isDemo) {
       if (modeNow === 'watch') {
@@ -2790,14 +3206,21 @@
       winTool: $('#winTool'),
       winToolText: $('#winToolText'),
       deskStage: $('#deskStage'),
+      deskIcons: $('#deskIcons'),
       winFiles: $('#winFiles'),
       winEditor: $('#winEditor'),
       winTerminal: $('#winTerminal'),
+      winPreview: $('#winPreview'),
       taskbarApps: $('#taskbarApps'),
+      taskClock: $('#taskClock'),
       taskBtns: null,
       windows: null,
+      filesLabel: $('#filesLabel'),
       editorLabel: $('#editorLabel'),
       terminalLabel: $('#terminalLabel'),
+      previewLabel: $('#previewLabel'),
+      previewStatus: $('#previewStatus'),
+      previewUrl: $('#previewUrl'),
       explorer: $('#explorer'),
       explorerCount: $('#explorerCount'),
       edTabs: $('#edTabs'),
@@ -2837,9 +3260,23 @@
       toast: $('#toast'),
     };
 
-    els.windows = { files: els.winFiles, editor: els.winEditor, terminal: els.winTerminal };
+    els.windows = { files: els.winFiles, editor: els.winEditor, terminal: els.winTerminal, preview: els.winPreview };
     els.taskBtns = {};
     $$('.task-btn').forEach((btn) => { els.taskBtns[btn.dataset.win] = btn; });
+    // Resize grips on every desktop window (right edge, bottom edge, bottom-right corner).
+    for (const app of WINDOW_APPS) {
+      const winEl = els.windows[app];
+      if (!winEl) continue;
+      for (const dir of ['e', 's', 'se']) {
+        const grip = document.createElement('span');
+        grip.className = `win-resize win-resize-${dir}`;
+        grip.dataset.resize = dir;
+        grip.setAttribute('aria-hidden', 'true');
+        winEl.appendChild(grip);
+      }
+    }
+    updateClock();
+    window.setInterval(updateClock, 15000);
 
     state.settings = loadSettings();
 
@@ -2934,15 +3371,29 @@
     }
 
     els.simScreen.addEventListener('pointerdown', (event) => {
-      const bar = event.target.closest ? event.target.closest('.win-titlebar') : null;
-      if (bar) startWindowDrag(event, bar);
       const winEl = event.target.closest ? event.target.closest('.desk-window') : null;
       if (winEl && state.windows && state.windows[winEl.dataset.app]) focusWindow(winEl.dataset.app);
+      const grip = event.target.closest ? event.target.closest('.win-resize') : null;
+      if (grip) {
+        startWindowResize(event, grip);
+        return;
+      }
+      const bar = event.target.closest ? event.target.closest('.win-titlebar') : null;
+      if (bar) startWindowDrag(event, bar);
     });
-    els.simScreen.addEventListener('pointermove', moveWindowDrag);
-    els.simScreen.addEventListener('pointerup', endWindowDrag);
-    els.simScreen.addEventListener('pointercancel', endWindowDrag);
+    els.simScreen.addEventListener('pointermove', (event) => {
+      if (state.windowResize) moveWindowResize(event);
+      else moveWindowDrag(event);
+    });
+    els.simScreen.addEventListener('pointerup', (event) => { endWindowResize(event); endWindowDrag(event); });
+    els.simScreen.addEventListener('pointercancel', (event) => { endWindowResize(event); endWindowDrag(event); });
+    els.simScreen.addEventListener('dblclick', (event) => {
+      const bar = event.target.closest ? event.target.closest('.win-titlebar') : null;
+      if (!bar || (event.target.closest && event.target.closest('.wbtn'))) return;
+      toggleMaximize(bar.dataset.drag);
+    });
     els.simScreen.addEventListener('click', handleWindowButton);
+    if (els.deskIcons) els.deskIcons.addEventListener('click', handleDesktopIcon);
     if (els.taskbarApps) els.taskbarApps.addEventListener('click', handleTaskClick);
     els.termForm.addEventListener('focusin', () => focusWindow('terminal'));
 

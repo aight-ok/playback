@@ -1568,6 +1568,301 @@ button {
   white-space: nowrap;
 }
 
+/* Desktop icons rail (left edge of the stage) */
+
+.desk-icons {
+  position: absolute;
+  top: 6px;
+  left: 4px;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 38px;
+}
+
+.desk-icon {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  width: 100%;
+  padding: 3px 1px 2px;
+  border: 1px solid transparent;
+  border-radius: 2px;
+  background: transparent;
+  color: var(--text-soft);
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.desk-icon:hover,
+.desk-icon:focus-visible {
+  border-color: var(--line-strong);
+  background: rgba(244, 244, 242, 0.06);
+  color: var(--text);
+}
+
+.desk-icon-tile {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 24px;
+  border: 1px solid var(--line-strong);
+  border-radius: 2px;
+  background: var(--surface);
+}
+
+.desk-icon:hover .desk-icon-tile {
+  border-color: var(--text-soft);
+}
+
+.desk-icon-tile svg {
+  display: block;
+  width: 13px;
+  height: 13px;
+}
+
+.desk-icon-label {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-family: var(--mono);
+  font-size: 7px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+/* Resize grips on floating windows */
+
+.win-resize {
+  position: absolute;
+  z-index: 6;
+  touch-action: none;
+}
+
+.win-resize-e {
+  top: 0;
+  right: 0;
+  width: 6px;
+  height: 100%;
+  cursor: ew-resize;
+}
+
+.win-resize-s {
+  left: 0;
+  bottom: 0;
+  width: 100%;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.win-resize-se {
+  right: 0;
+  bottom: 0;
+  width: 12px;
+  height: 12px;
+  cursor: nwse-resize;
+  z-index: 7;
+}
+
+.win-resize-se::after {
+  content: "";
+  position: absolute;
+  right: 1px;
+  bottom: 1px;
+  width: 5px;
+  height: 5px;
+  border-right: 1px solid var(--line-strong);
+  border-bottom: 1px solid var(--line-strong);
+  opacity: 0;
+  transition: opacity 0.12s ease;
+}
+
+.desk-window[data-focused="true"] .win-resize-se::after {
+  opacity: 1;
+}
+
+.desk-window[data-maximized="true"] .win-resize {
+  display: none;
+}
+
+.desk-window[data-maximized="true"] {
+  border-radius: 0;
+}
+
+.sim-screen.is-resizing-window {
+  user-select: none;
+}
+
+/* Preview app (mock storefront browser) */
+
+.preview-body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  background: #0b0b0e;
+}
+
+.preview-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  height: 22px;
+  padding: 0 7px;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface);
+  font-family: var(--mono);
+  font-size: 8px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.preview-dots {
+  display: inline-flex;
+  gap: 3px;
+  flex: none;
+}
+
+.preview-dots i {
+  width: 4px;
+  height: 4px;
+  background: var(--line-strong);
+}
+
+.preview-url {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--text-soft);
+}
+
+.preview-status {
+  margin-left: auto;
+  flex: none;
+  color: var(--muted);
+}
+
+.preview-status[data-state="live"] { color: var(--green-soft); }
+.preview-status[data-state="warn"] { color: var(--amber-soft); }
+.preview-status[data-state="error"] { color: var(--red-soft); }
+
+.preview-page {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+  padding: 8px;
+  background: #0e0e12;
+  color: var(--text);
+}
+
+.pv-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 7.5px;
+  letter-spacing: 0.08em;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.pv-logo {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--text);
+  letter-spacing: 0.14em;
+}
+
+.pv-cart { margin-left: auto; }
+
+.pv-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding: 10px 9px;
+  border: 1px solid var(--line);
+  background: linear-gradient(135deg, rgba(244, 244, 242, 0.08), rgba(244, 244, 242, 0.01));
+}
+
+.pv-kicker {
+  font-family: var(--mono);
+  font-size: 7px;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--faint);
+}
+
+.pv-hero strong {
+  font-size: 15px;
+  line-height: 1.1;
+  letter-spacing: -0.01em;
+}
+
+.pv-cta {
+  align-self: flex-start;
+  margin-top: 3px;
+  padding: 3px 6px;
+  border: 1px solid var(--line-strong);
+  font-family: var(--mono);
+  font-size: 7.5px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-soft);
+}
+
+.pv-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  margin-top: 6px;
+}
+
+.pv-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  min-width: 0;
+}
+
+.pv-thumb {
+  display: block;
+  height: 24px;
+  margin-bottom: 2px;
+  background: repeating-linear-gradient(135deg, rgba(244, 244, 242, 0.14) 0 1px, transparent 1px 6px), var(--surface-2);
+}
+
+.pv-name {
+  font-size: 8px;
+  color: var(--text-soft);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pv-price {
+  font-family: var(--mono);
+  font-size: 8px;
+  color: var(--muted);
+}
+
+.explorer-row.is-new {
+  animation: rowAdded 0.9s ease-out both;
+}
+
 /* Floating windows */
 
 .desk-window {
@@ -1731,6 +2026,13 @@ button {
   width: 7px;
   height: 1px;
   background: currentColor;
+}
+
+.wbtn[data-act="max"] i {
+  width: 7px;
+  height: 6px;
+  border: 1px solid currentColor;
+  border-top-width: 2px;
 }
 
 .wbtn[data-act="close"] i {
@@ -2287,6 +2589,43 @@ button {
 
 .task-btn[data-active="true"]::after {
   background: var(--text);
+}
+
+.task-clock {
+  flex: none;
+  padding-left: 7px;
+  border-left: 1px solid var(--line);
+  font-family: var(--mono);
+  font-size: 8.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+  color: var(--text-soft);
+  white-space: nowrap;
+}
+
+@media (max-width: 1120px) {
+  .taskbar {
+    gap: 4px;
+    padding: 0 4px;
+  }
+
+  .taskbar-brand {
+    display: none;
+  }
+
+  .task-btn {
+    gap: 4px;
+    padding: 0 7px;
+  }
+
+  .task-clock {
+    padding-left: 5px;
+  }
+}
+
+@keyframes rowAdded {
+  0% { background: rgba(240, 160, 42, 0.34); }
+  100% { background: transparent; }
 }
 
 @keyframes lineScan {

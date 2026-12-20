@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07090b">
+  <meta name="description" content="Playback is a small agent firewall demo. Watch an AI agent work, and step in before it deletes files.">
+  <title>Playback — Agent Firewall</title>
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#canvas">Skip to agent activity</a>
+
+  <div class="ambient" aria-hidden="true"></div>
+
+  <div class="app" id="app" data-mode="guard" data-run="idle">
+    <!-- LEFT RAIL -->
+    <aside class="rail glass" aria-label="Chat and safety controls">
+      <header class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" fill="currentColor" fill-opacity=".05"/>
+            <path d="M4.4 9.8 16 16.3l11.6-6.5L16 3.3 4.4 9.8Z" fill="currentColor" fill-opacity=".2"/>
+            <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+            <path d="M4.3 9.8 16 16.4l11.7-6.6M16 16.4V30" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          </svg>
+        </span>
+        <span class="brand-text">
+          <span class="brand-name">PLAYBACK</span>
+          <span class="brand-sub">Agent firewall</span>
+        </span>
+        <span class="mock-badge">Mock</span>
+      </header>
+
+      <section class="chat" aria-label="Chat">
+        <div class="chat-head">
+          <span class="eyebrow">Chat</span>
+          <span class="chat-status"><span class="chat-status-sq" aria-hidden="true"></span>Mock agent</span>
+        </div>
+        <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="Chat messages"></div>
+        <form class="chat-form" id="chatForm" autocomplete="off">
+          <label class="sr-only" for="chatInput">Message the mock agent</label>
+          <input id="chatInput" name="message" type="text" maxlength="280" placeholder="Message the mock agent…" enterkeyhint="send">
+          <button type="submit" aria-label="Send message" title="Send message">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M12 19V5M6 11l6-6 6 6"/>
+            </svg>
+          </button>
+        </form>
+      </section>
+
+      <section class="controls" aria-label="Safety controls">
+        <div class="control-head">
+          <span class="eyebrow">Safety mode</span>
+          <span class="mode-read" id="modeRead">GUARD</span>
+        </div>
+        <div class="mode-toggle" id="modeToggle" role="radiogroup" aria-label="Safety mode">
+          <span class="mode-thumb" aria-hidden="true"></span>
+          <button type="button" class="mode-btn" role="radio" aria-checked="false" data-mode="watch" tabindex="-1">Watch</button>
+          <button type="button" class="mode-btn" role="radio" aria-checked="true" data-mode="guard" tabindex="0">Guard</button>
+          <button type="button" class="mode-btn" role="radio" aria-checked="false" data-mode="yolo" tabindex="-1">Yolo</button>
+        </div>
+        <p class="mode-help" id="modeHelp">Pauses risky actions and asks you before anything is deleted.</p>
+        <button class="run-btn" id="runBtn" type="button">
+          <span class="run-btn-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.4v13.2L19 12 8.5 5.4Z" fill="currentColor"/></svg>
+          </span>
+          <span class="run-btn-label" id="runBtnLabel">Run Demo Sequence</span>
+          <span class="run-btn-meta" id="runBtnMeta">4 steps</span>
+        </button>
+      </section>
+    </aside>
+
+    <!-- WORKSPACE: CENTER STAGE + BOTTOM TIMELINE -->
+    <main class="workspace">
+      <section class="stage glass" aria-label="Simulated agent desktop">
+        <header class="stage-bar">
+          <div class="workspace-id">
+            <span class="cube-tile" aria-hidden="true">
+              <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
+                <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" fill="currentColor" fill-opacity=".06"/>
+                <path d="M4.4 9.8 16 16.3l11.6-6.5L16 3.3 4.4 9.8Z" fill="currentColor" fill-opacity=".18"/>
+                <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+                <path d="M4.3 9.8 16 16.4l11.7-6.6M16 16.4V30" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+              </svg>
+            </span>
+            <span class="ws-text">
+              <span class="ws-label">Workspace</span>
+              <span class="ws-name">acme-storefront</span>
+            </span>
+            <span class="chip">mock repo</span>
+          </div>
+          <div class="stage-meta">
+            <span class="mode-chip" id="modeChip" data-mode="guard" title="Current safety mode">
+              <span class="chip-square" aria-hidden="true"></span>
+              <span id="modeChipText">Guard</span>
+            </span>
+            <span class="run-state" id="runState" data-state="idle" role="status" aria-live="polite">
+              <span class="state-dot" aria-hidden="true"></span>
+              <span id="runStateText">Idle</span>
+            </span>
+          </div>
+        </header>
+
+        <div class="canvas" id="canvas" tabindex="-1">
+          <div class="canvas-decor" aria-hidden="true">
+            <svg class="decor-cube decor-cube-a" viewBox="0 0 200 200" fill="none">
+              <path d="M100 14 182 61v78l-82 47-82-47V61l82-47Z" stroke="currentColor" stroke-width="1"/>
+              <path d="M18 61l82 47 82-47M100 108v78" stroke="currentColor" stroke-width="1"/>
+              <path d="M59 38 141 85v78M141 38 59 85v78" stroke="currentColor" stroke-width=".7" opacity=".5"/>
+            </svg>
+            <svg class="decor-cube decor-cube-b" viewBox="0 0 200 200" fill="none">
+              <path d="M100 14 182 61v78l-82 47-82-47V61l82-47Z" stroke="currentColor" stroke-width="1"/>
+              <path d="M18 61l82 47 82-47M100 108v78" stroke="currentColor" stroke-width="1"/>
+            </svg>
+          </div>
+
+          <div class="canvas-inner">
+            <section class="empty-state" id="emptyState" aria-labelledby="emptyTitle">
+              <div class="empty-mark" aria-hidden="true">
+                <svg viewBox="0 0 32 32" fill="none">
+                  <path d="M16 2.5 28.5 9.5v14L16 30.5 3.5 23.5v-14L16 2.5Z" fill="currentColor" fill-opacity=".05"/>
+                  <path d="M4 9.6 16 16.3l12-6.7L16 2.9 4 9.6Z" fill="currentColor" fill-opacity=".22"/>
+                  <path d="M16 2.5 28.5 9.5v14L16 30.5 3.5 23.5v-14L16 2.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+                  <path d="M3.9 9.6 16 16.4l12.1-6.8M16 16.4v14" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
+                </svg>
+              </div>
+              <span class="eyebrow">Mock desktop · no API needed</span>
+              <h1 id="emptyTitle">Watch the agent work.<br>Step in when it matters.</h1>
+              <p>Playback sits between an AI agent and your files. Run the demo to see it read, edit, and pause a risky delete before any files are lost.</p>
+
+              <ol class="queue" aria-label="Demo sequence">
+                <li>
+                  <span class="q-num">01</span>
+                  <span class="q-text"><strong>Read config.json</strong><span>Runs on its own</span></span>
+                  <i class="q-dot q-safe" aria-hidden="true"></i>
+                </li>
+                <li>
+                  <span class="q-num">02</span>
+                  <span class="q-text"><strong>Edit app.js</strong><span>Shows the diff</span></span>
+                  <i class="q-dot q-safe" aria-hidden="true"></i>
+                </li>
+                <li>
+                  <span class="q-num">03</span>
+                  <span class="q-text"><strong>rm -rf /src/components</strong><span>Firewall checkpoint</span></span>
+                  <i class="q-dot q-paused" aria-hidden="true"></i>
+                </li>
+                <li>
+                  <span class="q-num">04</span>
+                  <span class="q-text"><strong>git status --short</strong><span>Checks the result</span></span>
+                  <i class="q-dot q-next" aria-hidden="true"></i>
+                </li>
+              </ol>
+            </section>
+
+            <div class="feed" id="feed" aria-label="Agent actions"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="timeline glass" aria-label="Action timeline">
+        <div class="transport">
+          <button class="transport-btn" id="playBtn" type="button" aria-label="Run demo sequence" title="Run demo sequence">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.4v13.2L19 12 8.5 5.4Z" fill="currentColor"/></svg>
+          </button>
+          <div class="timecode" aria-hidden="true">
+            <span class="time-now" id="timeNow">00:00</span>
+            <span class="time-sep">/</span>
+            <span>00:08</span>
+          </div>
+        </div>
+
+        <div class="scrub" id="scrub">
+          <div class="scrub-track" id="scrubTrack">
+            <span class="scrub-rail" aria-hidden="true"></span>
+            <span class="scrub-fill" id="scrubFill" aria-hidden="true"></span>
+            <span class="scrub-head" id="scrubHead" aria-hidden="true"></span>
+            <div class="tl-nodes" id="tlNodes"></div>
+          </div>
+        </div>
+
+        <div class="legend" aria-label="Timeline legend">
+          <span class="legend-item"><i class="legend-dot is-safe" aria-hidden="true"></i>Safe</span>
+          <span class="legend-item"><i class="legend-dot is-paused" aria-hidden="true"></i>Paused</span>
+          <span class="legend-item"><i class="legend-dot is-approved" aria-hidden="true"></i>Auto-approved</span>
+          <span class="legend-item"><i class="legend-dot is-blocked" aria-hidden="true"></i>Blocked</span>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- FIREWALL ALERT -->
+  <dialog class="firewall" id="firewallDialog" aria-labelledby="fwTitle" aria-describedby="fwDesc">
+    <div class="fw-inner">
+      <div class="fw-head">
+        <span class="fw-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3 4.5 6v5.4c0 4.3 3 8 7.5 9.6 4.5-1.6 7.5-5.3 7.5-9.6V6L12 3Z"/>
+            <path d="M12 8v4.5M12 16h.01"/>
+          </svg>
+        </span>
+        <div class="fw-copy">
+          <span class="eyebrow fw-eyebrow">Firewall Alert</span>
+          <h2 id="fwTitle">Wants to DELETE 14 files in /src/components</h2>
+        </div>
+      </div>
+
+      <p class="fw-desc" id="fwDesc">The agent wants to run a command that permanently deletes this folder. Once it runs, the files cannot be recovered.</p>
+
+      <div class="fw-command">
+        <span class="fw-prompt" aria-hidden="true">$</span>
+        <code>rm -rf /src/components</code>
+        <span class="fw-risk">High risk</span>
+      </div>
+
+      <dl class="fw-facts">
+        <div><dt>Action</dt><dd>Delete folder</dd></div>
+        <div><dt>Scope</dt><dd>14 files inside</dd></div>
+        <div><dt>Undo</dt><dd>Not available</dd></div>
+      </dl>
+
+      <div class="fw-actions">
+        <button class="btn btn-block" id="fwBlock" type="button">Block</button>
+        <button class="btn btn-allow" id="fwAllow" type="button">Allow Once</button>
+      </div>
+      <p class="fw-hint">Block keeps the files and lets the agent continue. Allow Once deletes them now.</p>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <noscript>
+    <div class="noscript">Playback needs JavaScript to run the demo.</div>
+  </noscript>
+</body>
+</html>

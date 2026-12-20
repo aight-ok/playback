@@ -630,6 +630,171 @@
     return { modified, deleted, added };
   }
 
+  // Read one $(...) or `...` group that starts at index `start`.
+  // Returns { op, inner, end }, where `end` is the index after the closing mark.
+  function readShellSubstitution(raw, start) {
+    if (raw[start] === '`') {
+      let inner = '';
+      let i = start + 1;
+      while (i < raw.length) {
+        const ch = raw[i];
+        if (ch === '\\' && i + 1 < raw.length) {
+          inner += ch + raw[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === '`') return { op: '`', inner, end: i + 1 };
+        inner += ch;
+        i += 1;
+      }
+      return { op: '`', inner, end: raw.length };
+    }
+    // $( ... ), with nesting and quotes.
+    let inner = '';
+    let depth = 1;
+    let quote = null;
+    let i = start + 2;
+    while (i < raw.length) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (quote === "'") {
+        inner += ch;
+        if (ch === "'") quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < raw.length) {
+        inner += ch + next;
+        i += 2;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '"') quote = null;
+        inner += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; inner += ch; i += 1; continue; }
+      if (ch === '$' && next === '(') { depth += 1; inner += '$('; i += 2; continue; }
+      if (ch === '(') { depth += 1; inner += ch; i += 1; continue; }
+      if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) return { op: '$(', inner, end: i + 1 };
+        inner += ch;
+        i += 1;
+        continue;
+      }
+      inner += ch;
+      i += 1;
+    }
+    return { op: '$(', inner, end: raw.length };
+  }
+
+  // Walk a shell line with quote and escape awareness.
+  // Returns the chaining and substitution operators that the shell would act on,
+  // the simple commands joined by those operators, and the inner text of each substitution.
+  // Joiners inside quotes are plain text. Substitutions inside double quotes still count,
+  // because the shell runs them there too.
+  function scanShellCommand(raw) {
+    const operators = [];
+    const parts = [];
+    const substitutions = [];
+    let buf = '';
+    let quote = null;
+    let i = 0;
+    const pushPart = () => {
+      const part = buf.trim();
+      if (part) parts.push(part);
+      buf = '';
+    };
+    while (i < raw.length) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (quote === "'") {
+        buf += ch;
+        if (ch === "'") quote = null;
+        i += 1;
+        continue;
+      }
+      if (ch === '\\' && i + 1 < raw.length) {
+        buf += ch + next;
+        i += 2;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '"') { quote = null; buf += ch; i += 1; continue; }
+        if (ch === '`' || (ch === '$' && next === '(')) {
+          const sub = readShellSubstitution(raw, i);
+          operators.push(sub.op);
+          substitutions.push(sub.inner);
+          i = sub.end;
+          continue;
+        }
+        buf += ch;
+        i += 1;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; buf += ch; i += 1; continue; }
+      if (ch === '`' || (ch === '$' && next === '(')) {
+        const sub = readShellSubstitution(raw, i);
+        operators.push(sub.op);
+        substitutions.push(sub.inner);
+        i = sub.end;
+        continue;
+      }
+      if ((ch === '&' && next === '&') || (ch === '|' && next === '|')) {
+        operators.push(ch + next);
+        pushPart();
+        i += 2;
+        continue;
+      }
+      if (ch === ';' || ch === '|') {
+        operators.push(ch);
+        pushPart();
+        i += 1;
+        continue;
+      }
+      buf += ch;
+      i += 1;
+    }
+    pushPart();
+    return { operators, parts, substitutions };
+  }
+
+  // A line with chaining or substitution is always risky: a later part can do harm
+  // even when the first word is harmless, such as "ls && rm app.js".
+  function classifyChained(raw, scan) {
+    const chainOps = scan.operators.filter((op) => op !== '`' && op !== '$(');
+    const hidden = scan.operators.some((op) => op === '`' || op === '$(');
+    const inner = scan.substitutions.map((part) => part.trim()).filter(Boolean);
+    const parts = [...scan.parts, ...inner].filter(Boolean);
+    const opText = [...new Set(scan.operators)].join(' ');
+    const onlyHidden = hidden && chainOps.length === 0;
+    const title = onlyHidden
+      ? `Wants to RUN a command that hides another command (${opText}): ${raw}`
+      : `Wants to RUN a chained command (${opText}): ${raw}`;
+    const desc = hidden
+      ? 'The line includes shell substitution. That runs a hidden command inside the line. The firewall reads the whole line, not only the first word.'
+      : `The line joins ${parts.length} commands with ${opText}. The firewall reads the whole line, not only the first word, because a later command can delete or change files.`;
+    return {
+      level: 'risky',
+      kind: 'chain',
+      command: raw,
+      parts,
+      operators: scan.operators,
+      target: '',
+      summary: {
+        title,
+        desc,
+        action: onlyHidden ? 'Run hidden command' : 'Run chained commands',
+        scope: parts.length > 1 ? `${parts.length} commands in one line` : 'One shell line',
+        undo: 'Not available',
+        riskLabel: 'High risk',
+        hint: 'Block skips the whole line. Allow Once runs every part in the mock workspace.',
+      },
+    };
+  }
+
   // Inspect a command before it runs.
   // Returns { level: 'safe'|'risky', kind, command, target?, summary }.
   // summary holds the plain-English text that the Firewall Alert shows.
@@ -646,6 +811,10 @@
     if (!raw) {
       return result('risky', 'unknown', { title: 'Wants to run an empty command', desc: 'The firewall could not read this command.', action: 'Unknown', scope: 'Unknown', undo: 'Not available' });
     }
+
+    // Check the whole line first for shell chaining and command substitution.
+    const scan = scanShellCommand(raw);
+    if (scan.operators.length > 0) return classifyChained(raw, scan);
 
     // Elevated commands.
     if (first === 'sudo') {
@@ -739,6 +908,20 @@
   // Apply a classified risky command to the virtual file tree (mock only).
   function runCommandOnTree(cls, tree) {
     if (!cls) return;
+    if (cls.kind === 'chain') {
+      // Run every part of the line so a later command such as "rm app.js" still counts.
+      for (const part of cls.parts || []) {
+        const sub = classifyAction(part);
+        if (sub.kind === 'chain') {
+          runCommandOnTree(sub, tree);
+        } else if (sub.level === 'safe') {
+          if (sub.kind === 'edit' && (!sub.target || sub.target === 'app.js')) applyTreeEdit(tree);
+        } else {
+          runCommandOnTree(sub, tree);
+        }
+      }
+      return;
+    }
     if (cls.kind === 'delete') {
       const target = cls.target;
       if (!target) {
@@ -1025,6 +1208,14 @@
     const args = cmd.split(/\s+/).slice(1);
     const tone = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
     const diff = diffTree(preTree || INITIAL_TREE, state.fs);
+
+    // A chained or substituted line prints the output of each part in order.
+    const scan = scanShellCommand(cmd);
+    if (scan.operators.length > 0) {
+      const parts = [...scan.parts, ...scan.substitutions.map((part) => part.trim()).filter(Boolean)];
+      const pieces = parts.map((part) => commandBodyHtml(card, part, preTree)).filter(Boolean);
+      return pieces.length ? pieces.join('\n') : tone('term-tone-muted', 'ran in the mock workspace (no output)');
+    }
 
     if (['ls', 'll', 'dir'].includes(first)) {
       const target = normalizePath(args.find((a) => !a.startsWith('-')) || '');
@@ -1333,6 +1524,10 @@
     if (cls.kind === 'move') return `Moves ${cls.summary.scope}`;
     if (cls.kind === 'network') return 'Contacts network';
     if (cls.kind === 'permission') return 'Changes permissions';
+    if (cls.kind === 'chain') {
+      const hidden = (cls.operators || []).some((op) => op === '`' || op === '$(');
+      return hidden ? 'Hides a command' : 'Chains commands';
+    }
     return cls.summary.action || 'Risky';
   }
 
@@ -1371,7 +1566,7 @@
       note = 'Ran without a pause in YOLO mode. Auto-approved.';
     }
 
-    const flagHtml = cls.level === 'risky' && ['delete', 'overwrite', 'move', 'network', 'permission'].includes(cls.kind)
+    const flagHtml = cls.level === 'risky' && ['delete', 'overwrite', 'move', 'network', 'permission', 'chain'].includes(cls.kind)
       ? `<span class="risk-flag">${escapeHtml(shortRisk(cls))}</span>`
       : '';
     const reasonHtml = action.reason

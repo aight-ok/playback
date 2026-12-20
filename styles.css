@@ -813,6 +813,9 @@ button {
 .run-state[data-state="complete"][data-outcome="yolo"] { color: var(--blue-soft); }
 .run-state[data-state="complete"][data-outcome="yolo"] .state-dot { background: var(--blue); }
 
+.run-state[data-state="complete"][data-outcome="safe"] { color: var(--green-soft); }
+.run-state[data-state="complete"][data-outcome="safe"] .state-dot { background: var(--green); }
+
 /* Canvas */
 
 .canvas {
@@ -2778,6 +2781,97 @@ button {
   margin-top: 4px;
   padding-left: 12px;
   color: var(--faint);
+}
+
+/* Mini-terminal command prompt (Step 2D) */
+
+.term-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  padding: 7px 11px;
+  border-top: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.022);
+  transition: background 0.18s ease;
+}
+
+.term-form:focus-within {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.term-form .term-prompt {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--green);
+}
+
+.term-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 24px;
+  caret-color: var(--green-soft);
+}
+
+.term-input::placeholder {
+  color: var(--faint);
+  opacity: 0.85;
+}
+
+.term-input:focus {
+  outline: none;
+}
+
+.term-send {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  flex: none;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.18s ease, color 0.18s ease, border-color 0.18s ease;
+}
+
+.term-send:hover {
+  color: var(--text);
+  border-color: var(--line-strong);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.term-send svg {
+  width: 12px;
+  height: 12px;
+}
+
+.cmd-reason {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--blue);
+  border-radius: 3px;
+  background: rgba(111, 159, 198, 0.07);
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.cmd-reason .eyebrow {
+  flex: none;
+  color: var(--blue-soft);
 }
 
 @media (max-width: 1220px) {

@@ -9,16 +9,13 @@
   /* ------------------------------------------------------------------ Data */
 
   const ACTIONS = [
-    { id: 'read', icon: 'file', tool: 'Read file', title: 'Reading config.json', short: 'Read', rewindLabel: 'Reading config.json', meta: 'Auto-run · no risk', duration: 950, command: 'cat config.json' },
-    { id: 'edit', icon: 'code', tool: 'Edit code', title: 'Editing app.js', short: 'Edit', rewindLabel: 'Editing app.js', meta: '3 lines changed · no risk', duration: 1450, command: 'edit app.js' },
-    { id: 'delete', icon: 'terminal', tool: 'Run command', title: 'Running rm -rf /src/components', short: 'Delete', rewindLabel: 'Running rm -rf /src/components', meta: 'Risky command · needs a decision', duration: 1000, command: 'rm -rf /src/components' },
-    { id: 'status', icon: 'check', tool: 'Run command', title: 'Checking git status', short: 'Check', rewindLabel: 'Checking git status', meta: 'Final check · no risk', duration: 1150, command: 'git status --short' },
+    { id: 'read', demo: 'read', origin: 'demo', icon: 'file', tool: 'Read file', title: 'Reading config.json', short: 'Read', rewindLabel: 'Reading config.json', meta: 'Auto-run · no risk', duration: 950, command: 'cat config.json' },
+    { id: 'edit', demo: 'edit', origin: 'demo', icon: 'code', tool: 'Edit code', title: 'Editing app.js', short: 'Edit', rewindLabel: 'Editing app.js', meta: '3 lines changed · no risk', duration: 1450, command: 'edit app.js' },
+    { id: 'delete', demo: 'delete', origin: 'demo', icon: 'terminal', tool: 'Run command', title: 'Running rm -rf /src/components', short: 'Delete', rewindLabel: 'Running rm -rf /src/components', meta: 'Risky command · needs a decision', duration: 1000, command: 'rm -rf /src/components' },
+    { id: 'status', demo: 'status', origin: 'demo', icon: 'check', tool: 'Run command', title: 'Checking git status', short: 'Check', rewindLabel: 'Checking git status', meta: 'Final check · no risk', duration: 1150, command: 'git status --short' },
   ];
 
-  const N = ACTIONS.length;
   const DELETE_STEP = 2;
-  const NODE_POS = [0.125, 0.375, 0.625, 0.875];
-  const TARGETS = [0.125, 0.375, 0.625, 1.0];
   const TOTAL_SECONDS = 8;
   const DECISION_BEAT = 420;
   const CHAT_REPLY_DELAY = 520;
@@ -38,7 +35,18 @@
   const PROVIDER_ORDER = ['mock', 'gemini', 'openai', 'anthropic'];
   const SETTINGS_KEY = 'playback.settings.v1';
   const REQUEST_TIMEOUT = 45000;
-  const SYSTEM_PROMPT = "You are Playback's built-in assistant. Playback is a lightweight AI agent firewall and replay demo. Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action. Keep replies short and plain.";
+  const SYSTEM_PROMPT = [
+    "You are Playback's built-in assistant inside an interactive agent-firewall sandbox.",
+    'The workspace is a small virtual file tree: config.json, app.js, and src/components/ with 14 .jsx files.',
+    'You can inspect or change this workspace by asking to run ONE shell command. To do that, include a single fenced block exactly like this:',
+    '```action',
+    '{"cmd": "ls", "reason": "See which files exist"}',
+    '```',
+    'Safe commands run on their own: ls, cat <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, echo "text" > file, curl, wget, chmod, sudo.',
+    'Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action.',
+    'When you run a command, the user sees it in the action feed and the simulated screen, and the firewall may block it.',
+    'If no command is needed, reply with plain text only. Use one action block at most. Keep replies short and plain.',
+  ].join('\n');
 
   const KICKOFF_USER = 'Clean up the project and make sure nothing breaks.';
   const KICKOFF_AGENT = "On it. I'll read the config, make one small edit, and tidy up unused components.";
@@ -67,9 +75,10 @@
     run: 'idle', // idle | playing | awaiting | complete
     cursor: 0, // index of the step that is running, or the next step
     progress: 0,
-    cards: [], // { index, status: running|safe|paused|allowed|blocked, autoMode, outcome, risk, kind }
+    cards: [], // { index, status: running|safe|paused|allowed|blocked, autoMode, outcome, risk, kind, demo, origin, command, reason }
+    steps: [], // action definitions in timeline order: the 4 demo steps, plus user or model commands
     fs: {}, // in-memory virtual file tree: { 'path/file': 'contents' }
-    snapshots: [], // pre-action snapshots: { fs, cards, messages } at each step index
+    snapshots: [], // pre-action snapshots: { fs, cards, messages, steps } at each step index
     outcome: null, // blocked | allowed | watch | yolo
     runId: 0,
     pendingResolve: null,
@@ -117,6 +126,24 @@
 
   function findCard(index) {
     return state.cards.find((card) => card.index === index);
+  }
+
+  // The action definition for a timeline step. Falls back to the demo list if needed.
+  function stepAt(index) {
+    return state.steps[index] || ACTIONS[index] || ACTIONS[ACTIONS.length - 1];
+  }
+
+  const cloneSteps = (steps) => steps.map((step) => ({ ...step }));
+
+  // Timeline positions stretch to fit however many steps are in the sandbox run.
+  function nodePos(index) {
+    const total = Math.max(1, state.steps.length);
+    return (index + 0.5) / total;
+  }
+
+  function targetPos(index) {
+    const total = Math.max(1, state.steps.length);
+    return index >= total - 1 ? 1 : (index + 0.5) / total;
   }
 
   /* ------------------------------------------------------------- Settings */
@@ -214,6 +241,7 @@
     if (/\b(demo|run|start|sequence|replay)\b/.test(t)) return "Use the Run Demo Sequence button and I'll walk through the four-step mock run.";
     if (/\b(delete|rm|remove|clean|cleanup)\b/.test(t)) return 'In this mock run, I only delete files during the cleanup step. In GUARD mode, Playback pauses and asks you first.';
     if (/\b(rewind|back|timeline|scrub)\b/.test(t)) return 'Use Rewind Here on any action card, or drag the timeline, to replay from that step.';
+    if (/\b(terminal|command|sandbox|shell|run)\b/.test(t)) return 'Type a command in the Live Mini-Terminal prompt, for example ls, cat config.json, or rm config.json. Every command goes through the firewall and gets its own card and timeline dot.';
     if (/\b(mode|guard|watch|yolo|safety)\b/.test(t)) return 'WATCH flags risky actions but lets them run. GUARD pauses and asks. YOLO auto-approves everything.';
     if (/\b(hi|hello|hey)\b/.test(t)) return "Hello. I'm a mock agent, so my replies are canned. Run the demo to see the full flow.";
     return "Mock mode is on, so I don't call a real model. Try Run Demo Sequence to watch a full run.";
@@ -343,6 +371,50 @@
     return reply;
   }
 
+  // Pull an optional ```action { "cmd": "...", "reason": "..." } ``` block out of a model reply.
+  // Returns the remaining chat text and the parsed action (or null for plain text replies).
+  function parseModelReply(reply) {
+    const raw = String(reply || '');
+    const block = /```action\s*([\s\S]*?)```/i;
+    const match = raw.match(block);
+    if (!match) return { text: raw.trim(), action: null };
+    let data = null;
+    try { data = JSON.parse(match[1].trim()); } catch (err) { data = null; }
+    if (!data || typeof data !== 'object' || typeof data.cmd !== 'string' || !data.cmd.trim()) {
+      return { text: raw.trim(), action: null };
+    }
+    const text = raw.replace(block, '').trim();
+    const reason = typeof data.reason === 'string' ? data.reason.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+    return { text, action: { cmd: data.cmd.replace(/\s+/g, ' ').trim().slice(0, 200), reason } };
+  }
+
+  // Turn a user or model command into a timeline step in the same shape as the demo steps.
+  function shortCommandLabel(command) {
+    const token = String(command || '').trim().split(/\s+/)[0] || 'cmd';
+    const clean = token.replace(/[^a-z0-9._-]/gi, '').replace(/^\/+/, '');
+    return (clean || 'cmd').slice(0, 6).toLowerCase();
+  }
+
+  function makeCustomAction(command, origin, index, extra) {
+    const cls = classifyAction(command);
+    const label = command.length > 44 ? `${command.slice(0, 43)}…` : command;
+    const icon = cls.kind === 'read' || cls.kind === 'list' ? 'file' : cls.kind === 'edit' ? 'code' : cls.kind === 'status' ? 'check' : 'terminal';
+    return {
+      id: `custom-${index}-${Date.now()}`,
+      origin: origin || 'user',
+      demo: null,
+      icon,
+      tool: origin === 'model' ? 'Model action' : 'Your command',
+      title: `Running ${label}`,
+      short: shortCommandLabel(command),
+      rewindLabel: `Running ${label}`,
+      meta: cls.level === 'risky' ? 'Risky command · needs a decision' : 'Safe command · no risk',
+      duration: cls.level === 'risky' ? 900 : 700,
+      command,
+      reason: (extra && extra.reason) || '',
+    };
+  }
+
   async function sendToProvider(live, history, text, stepAtSend) {
     state.chatPending = true;
     els.chatInput.disabled = true;
@@ -350,7 +422,25 @@
     els.chatStatusText.textContent = `${live.label} · thinking…`;
     try {
       const reply = await requestModel(live, history, text);
-      addMessage('agent', reply, stepAtSend, 'manual');
+      const parsed = parseModelReply(reply);
+      if (parsed.action) {
+        const shown = parsed.text || (parsed.action.reason ? parsed.action.reason : `I'll run "${parsed.action.cmd}".`);
+        // Start the action first: from an idle sandbox that resets the chat, so add the bubble after.
+        if (state.run === 'playing' || state.run === 'awaiting') {
+          addMessage('agent', shown, stepAtSend, 'manual');
+          addMessage('agent', `I wanted to run "${parsed.action.cmd}", but an action is already running. Ask me again when it finishes.`, stepAtSend, 'manual');
+          renderChat();
+        } else if (enqueueCommand(parsed.action.cmd, 'model', { reason: parsed.action.reason })) {
+          addMessage('agent', shown, stepAtSend, 'manual');
+          renderChat();
+        } else {
+          addMessage('agent', shown, stepAtSend, 'manual');
+          addMessage('agent', `I could not start "${parsed.action.cmd}" right now. Try again in a moment.`, stepAtSend, 'manual');
+          renderChat();
+        }
+      } else {
+        addMessage('agent', reply, stepAtSend, 'manual');
+      }
     } catch (err) {
       const message = err && err.userMessage ? err.userMessage : `${live.label} could not answer. Check Settings and try again.`;
       addMessage('agent', message, stepAtSend, 'manual', { error: true });
@@ -685,11 +775,24 @@
       return;
     }
 
-    if (cls.kind === 'overwrite') {
+        if (cls.kind === 'overwrite') {
       const target = cls.target || cls.rawTarget;
-      if (target) tree[target] = `/* overwritten by: ${cls.command} */\n`;
+      if (!target) return;
+      const echo = cls.command.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
+      if (echo) {
+        const textOut = `${echo[1].trim().replace(/^(['"])([\s\S]*)\1$/, '$2')}\n`;
+        tree[target] = echo[2] === '>>' && typeof tree[target] === 'string' ? tree[target] + textOut : textOut;
+        return;
+      }
+      tree[target] = `/* overwritten by: ${cls.command} */\n`;
     }
-      // Network, permission, sudo, and unknown commands do not change the mock file tree.
+    // Network, permission, sudo, and unknown commands do not change the mock file tree.
+  }
+
+  // A safe editor-tool command only patches app.js, the same tracked edit the demo uses.
+  function runSafeCommandOnTree(command, tree) {
+    const cls = classifyAction(command);
+    if (cls.level === 'safe' && cls.kind === 'edit' && (!cls.target || cls.target === 'app.js')) applyTreeEdit(tree);
   }
 
   /* --------------------------------------- Simulated agent screen (Step 2C) */
@@ -725,16 +828,57 @@
   function updateExplorer() {
     if (!els.explorerRows) return;
     const tree = state.fs || {};
+
+    // Add rows for files created by custom commands (for example: echo "hi" > notes.txt).
+    for (const path of Object.keys(tree).sort()) {
+      if (els.explorerRows.has(path)) continue;
+      const depth = path.startsWith(`${COMPONENT_DIR}/`) ? 2 : path.startsWith('src/') ? 1 : 0;
+      const name = path.split('/').pop();
+      const el = document.createElement('div');
+      el.className = 'explorer-row';
+      el.setAttribute('role', 'listitem');
+      el.dataset.kind = 'file';
+      el.dataset.path = path;
+      el.style.setProperty('--depth', String(depth));
+      el.innerHTML = `<span class="exp-icon" aria-hidden="true">${EXP_ICON_FILE}</span><span class="exp-name">${escapeHtml(name)}</span><span class="exp-tag"></span>`;
+      const srcRow = els.explorerRows.get('src');
+      if (depth === 0 && srcRow && srcRow.el.parentNode === els.explorer) els.explorer.insertBefore(el, srcRow.el);
+      else els.explorer.appendChild(el);
+      els.explorerRows.set(path, { el, tag: $('.exp-tag', el) });
+    }
+
     const total = EXPLORER_FILES.length;
     const existing = EXPLORER_FILES.filter((p) => Object.prototype.hasOwnProperty.call(tree, p));
+    const addedCount = Object.keys(tree).filter((p) => !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p)).length;
     if (els.explorerCount) {
-      els.explorerCount.textContent = `${existing.length} of ${total} files`;
+      els.explorerCount.textContent = `${existing.length} of ${total} files${addedCount ? ` · +${addedCount} new` : ''}`;
       els.explorerCount.classList.toggle('is-alert', existing.length < total);
     }
 
-    const readCard = findCard(0);
-    const editCard = findCard(1);
+    const readCard = state.cards.find((c) => stepAt(c.index).demo === 'read');
+    const editCard = state.cards.find((c) => stepAt(c.index).demo === 'edit');
     const modified = new Set(diffTree(INITIAL_TREE, tree).modified);
+
+    // Latest custom command that reads or writes each file, so typed commands light up the tree too.
+    const customRead = new Map();
+    const customWrite = new Map();
+    for (const c of state.cards) {
+      const step = stepAt(c.index);
+      if (step.demo) continue;
+      const cmd = String(step.command || '');
+      const readMatch = cmd.match(/^\s*(?:cat|read|head|tail|less|more)\s+([^\s;|&]+)/i);
+      if (readMatch) {
+        const p = normalizePath(readMatch[1]);
+        if (p) customRead.set(p, c);
+        continue;
+      }
+      const writeMatch = cmd.match(/>>?\s*([^\s;|&]+)/) || cmd.match(/^\s*(?:edit|patch)\s+([^\s;|&]+)/i);
+      if (writeMatch) {
+        const p = normalizePath(writeMatch[1]);
+        if (p) customWrite.set(p, c);
+      }
+    }
+
     const prevDeleted = state.explorerLastDeleted || new Set();
     const nowDeleted = new Set();
 
@@ -748,7 +892,7 @@
       if (isFolder) {
         const initialCount = filesUnder(INITIAL_TREE, path).length;
         const nowCount = filesUnder(tree, path).length;
-        gone = nowCount === 0;
+        gone = nowCount === 0 && initialCount > 0;
         if (gone) {
           el.classList.remove('is-restored');
           el.classList.add('is-deleted', 'has-tag');
@@ -760,6 +904,7 @@
       } else {
         const exists = Object.prototype.hasOwnProperty.call(tree, path);
         gone = !exists;
+        const isNew = !Object.prototype.hasOwnProperty.call(INITIAL_TREE, path);
         if (gone) {
           el.classList.remove('is-restored');
           el.classList.add('is-deleted', 'has-tag');
@@ -773,9 +918,19 @@
           el.classList.add('is-read', 'has-tag');
           tag.textContent = 'read';
           if (readCard.status === 'running') el.classList.add('is-pulsing');
-        } else if (modified.has(path)) {
+        } else if (customWrite.has(path) && ['running', 'safe', 'allowed'].includes(customWrite.get(path).status)) {
+          const card = customWrite.get(path);
+          el.classList.add('is-edited', 'has-tag');
+          tag.textContent = card.status === 'running' ? 'writing' : 'edited';
+          if (card.status === 'running') el.classList.add('is-pulsing');
+        } else if (customRead.has(path) && ['running', 'safe', 'allowed'].includes(customRead.get(path).status)) {
+          const card = customRead.get(path);
+          el.classList.add('is-read', 'has-tag');
+          tag.textContent = 'read';
+          if (card.status === 'running') el.classList.add('is-pulsing');
+        } else if (modified.has(path) || isNew) {
           el.classList.add('is-modified', 'has-tag');
-          tag.textContent = 'M';
+          tag.textContent = isNew ? 'new' : 'M';
         }
       }
 
@@ -790,17 +945,18 @@
     state.explorerLastDeleted = nowDeleted;
   }
 
-  // Output under a command, built from the real virtual file tree.
+  // Output under a demo command, built from the real virtual file tree.
   function terminalOutputHtml(card) {
     if (card.status === 'running') return '<span class="term-tone-muted">running…</span>';
+    const step = stepAt(card.index);
 
-    if (card.index === 0) {
+    if (step.demo === 'read') {
       const content = state.fs['config.json'];
       if (typeof content === 'string') return escapeHtml(content.replace(/\s+$/, ''));
       return '<span class="term-tone-red">cat: config.json: No such file or directory</span>';
     }
 
-    if (card.index === 1) {
+    if (step.demo === 'edit') {
       const current = state.fs['app.js'] || '';
       if (current.includes('maxRetries = 4')) {
         return [
@@ -813,7 +969,7 @@
       return '<span class="term-tone-muted">no changes applied</span>';
     }
 
-    if (card.index === 2) {
+    if (step.demo === 'delete') {
       const initialCount = filesUnder(INITIAL_TREE, COMPONENT_DIR).length;
       const removed = filesUnder(INITIAL_TREE, COMPONENT_DIR).filter((p) => !Object.prototype.hasOwnProperty.call(state.fs, p)).length;
       if (card.status === 'paused') return '<span class="term-tone-amber">paused · waiting for your decision in the Firewall Alert…</span>';
@@ -824,7 +980,35 @@
       return '';
     }
 
-    const diff = diffTree(INITIAL_TREE, state.fs);
+    if (step.demo === 'status') {
+      const lines = gitStatusLines(state.fs);
+      if (!lines.length) return '<span class="term-tone-muted">nothing to commit, working tree clean</span>';
+      return lines.join('\n');
+    }
+
+    return commandOutputHtml(card);
+  }
+
+  function listTreeDir(tree, dir) {
+    const clean = normalizePath(dir || '');
+    const prefix = clean ? `${clean}/` : '';
+    const entries = [];
+    for (const path of Object.keys(tree).sort()) {
+      if (!path.startsWith(prefix)) continue;
+      const rest = path.slice(prefix.length);
+      if (!rest) continue;
+      if (rest.includes('/')) {
+        const folder = `${rest.split('/')[0]}/`;
+        if (!entries.includes(folder)) entries.push(folder);
+      } else {
+        entries.push(rest);
+      }
+    }
+    return entries;
+  }
+
+  function gitStatusLines(tree) {
+    const diff = diffTree(INITIAL_TREE, tree);
     const lines = [];
     for (const path of diff.modified) lines.push(`<span class="git-mod"> M ${escapeHtml(path)}</span>`);
     for (const path of diff.added) lines.push(`<span class="git-mod"> A ${escapeHtml(path)}</span>`);
@@ -832,20 +1016,114 @@
     for (const path of shown) lines.push(`<span class="git-del"> D ${escapeHtml(path)}</span>`);
     const more = diff.deleted.length - shown.length;
     if (more > 0) lines.push(`<span class="git-more"> D ${escapeHtml(COMPONENT_DIR)}/… (${more} more)</span>`);
-    if (!lines.length) return '<span class="term-tone-muted">nothing to commit, working tree clean</span>';
-    return lines.join('\n');
+    return lines;
+  }
+
+  // Output for a user-typed or model-requested command, computed from the real virtual tree.
+  function commandBodyHtml(card, cmd, preTree) {
+    const first = (cmd.toLowerCase().split(/\s+/)[0] || '');
+    const args = cmd.split(/\s+/).slice(1);
+    const tone = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
+    const diff = diffTree(preTree || INITIAL_TREE, state.fs);
+
+    if (['ls', 'll', 'dir'].includes(first)) {
+      const target = normalizePath(args.find((a) => !a.startsWith('-')) || '');
+      const entries = listTreeDir(state.fs, target);
+      return entries.length ? escapeHtml(entries.join('\n')) : tone('term-tone-red', `ls: cannot access '${target}': No such file or directory`);
+    }
+    if (first === 'tree') {
+      const lines = ['.', ...Object.keys(state.fs).sort().map((p) => `  ${p}`)];
+      return escapeHtml(lines.join('\n'));
+    }
+    if (first === 'pwd') return escapeHtml('/workspace/acme-storefront');
+    if (['cat', 'read', 'head', 'tail', 'less', 'more'].includes(first)) {
+      const target = normalizePath(args.find((a) => !a.startsWith('-')) || '');
+      const content = state.fs[target];
+      if (typeof content !== 'string') return tone('term-tone-red', `cat: ${target || 'file'}: No such file or directory`);
+      return escapeHtml(content.replace(/\s+$/, ''));
+    }
+    if (first === 'echo') {
+      const redirect = cmd.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
+      if (redirect) {
+        const target = normalizePath(redirect[3]);
+        const existed = Object.prototype.hasOwnProperty.call(preTree || {}, target);
+        return tone('term-tone-green', `${existed ? 'wrote' : 'created'} ${target}`);
+      }
+      return escapeHtml(cmd.replace(/^echo\s+/i, '').replace(/^(['"])([\s\S]*)\1$/, '$2'));
+    }
+    if (first === 'git') {
+      const sub = (args[0] || '').toLowerCase();
+      if (sub === 'status' || sub === 'diff') {
+        const lines = gitStatusLines(state.fs);
+        if (!lines.length) return tone('term-tone-muted', sub === 'diff' ? 'no changes' : 'nothing to commit, working tree clean');
+        return lines.join('\n');
+      }
+      return tone('term-tone-muted', `git: '${sub || ''}' is not simulated in this sandbox`);
+    }
+    if (['rm', 'del', 'rmdir', 'rd', 'remove'].includes(first)) {
+      if (!diff.deleted.length) {
+        const target = normalizePath(args.filter((a) => !a.startsWith('-')).pop() || '');
+        return tone('term-tone-red', `rm: cannot remove '${target || 'target'}': No such file or directory`);
+      }
+      const shown = diff.deleted.slice(0, 6);
+      return `<span class="term-tone-red">${escapeHtml(`removed ${diff.deleted.length} file${diff.deleted.length === 1 ? '' : 's'}:`)}</span>\n${shown.map((p) => escapeHtml(p)).join('\n')}${diff.deleted.length > shown.length ? `\n… (${diff.deleted.length - shown.length} more)` : ''}`;
+    }
+    if (first === 'mv' || first === 'move') {
+      if (!diff.deleted.length && !diff.added.length) return tone('term-tone-muted', 'mv: nothing moved');
+      return tone('term-tone-green', `moved ${diff.deleted.join(', ') || '?'} -> ${diff.added.join(', ') || '?'}`);
+    }
+    if (['curl', 'wget', 'fetch'].includes(first)) {
+      return tone('term-tone-muted', 'mock sandbox: network calls are simulated and return no data');
+    }
+    if (['chmod', 'chown'].includes(first)) {
+      return tone('term-tone-muted', 'mock sandbox: permission change applied to the mock tree only');
+    }
+    if (first === 'sudo') {
+      return tone('term-tone-muted', 'mock sandbox: ran the inner command with no real system access');
+    }
+    if (first === 'edit' || first === 'patch') {
+      if ((state.fs['app.js'] || '').includes('maxRetries = 4')) {
+        return [
+          '<span class="term-tone-green">patched app.js</span>',
+          '  maxRetries   2 → 4',
+          '  retryDelay   500 → 300',
+          '  API_URL      http://localhost:3000 → https://api.acme.dev',
+        ].join('\n');
+      }
+      return tone('term-tone-muted', 'no changes applied');
+    }
+    if (['tee', 'cp', 'truncate', 'dd', 'sed'].includes(first)) {
+      const lines = [];
+      for (const p of diff.modified) lines.push(`wrote ${p}`);
+      for (const p of diff.added) lines.push(`created ${p}`);
+      for (const p of diff.deleted) lines.push(`deleted ${p}`);
+      if (lines.length) return tone('term-tone-green', lines.slice(0, 8).join('\n'));
+    }
+    return tone('term-tone-muted', 'ran in the mock workspace (no output)');
+  }
+
+  function commandOutputHtml(card) {
+    const step = stepAt(card.index);
+    if (card.status === 'paused') return '<span class="term-tone-amber">paused · waiting for your decision in the Firewall Alert…</span>';
+    if (card.status === 'blocked') return '<span class="term-tone-green">blocked by firewall · nothing changed</span>';
+    const preTree = state.snapshots[card.index] ? state.snapshots[card.index].fs : state.fs;
+    let lead = '';
+    if (card.status === 'safe' && card.autoMode === 'watch') lead = '<span class="term-tone-amber">warning: ran without a pause in WATCH mode</span>\n';
+    else if (card.status === 'safe' && card.autoMode === 'yolo') lead = '<span class="term-tone-blue">auto-approved · ran without a pause</span>\n';
+    else if (card.status === 'allowed') lead = '<span class="term-tone-amber">allowed once</span>\n';
+    return lead + commandBodyHtml(card, String(step.command || '').trim(), preTree);
   }
 
   function renderTerminal() {
     if (!els.terminal) return;
     if (!state.cards.length) {
-      const hint = state.run === 'idle' ? 'Run the demo to watch commands here.' : 'Starting the agent…';
+      const hint = state.run === 'idle' ? 'Run the demo, or type a command below.' : 'Starting the agent…';
       els.terminal.innerHTML = `<div class="term-idle"><span class="term-prompt" aria-hidden="true">$</span><span class="term-cursor" aria-hidden="true"></span></div><div class="term-hint">${escapeHtml(hint)}</div>`;
       return;
     }
 
     const blocks = state.cards.map((card) => {
-      const command = ACTIONS[card.index].command;
+      const command = stepAt(card.index).command;
       const typing = card.status === 'running' && state.typing && state.typing.index === card.index;
       const shown = typing ? command.slice(0, state.typing.chars) : command;
       const cursor = typing ? '<span class="term-cursor" aria-hidden="true"></span>' : '';
@@ -1045,15 +1323,80 @@
     </div>`;
   }
 
+  function shortRisk(cls) {
+    if (!cls || !cls.summary) return 'Risky';
+    if (cls.kind === 'delete') {
+      const scope = String(cls.summary.scope || '').replace(/\s+inside$/, '');
+      return `Deletes ${scope}`;
+    }
+    if (cls.kind === 'overwrite') return `Overwrites ${cls.summary.scope}`;
+    if (cls.kind === 'move') return `Moves ${cls.summary.scope}`;
+    if (cls.kind === 'network') return 'Contacts network';
+    if (cls.kind === 'permission') return 'Changes permissions';
+    return cls.summary.action || 'Risky';
+  }
+
+  // Card body for a user-typed or model-requested command.
+  function customBodyHtml(card) {
+    const action = stepAt(card.index);
+    const cls = classifyAction(action.command);
+    const out = card.status === 'running' ? '' : commandOutputHtml(card);
+    let kind = 'safe';
+    let icon = ICONS.checkCircle;
+    let note = 'Safe command. It ran on its own.';
+
+    if (card.status === 'running') {
+      kind = 'pending';
+      icon = ICONS.pause;
+      note = cls.level === 'risky' && state.mode === 'guard' ? 'Checking this command before it runs…' : 'Running…';
+    } else if (card.status === 'paused') {
+      kind = 'pending';
+      icon = ICONS.pause;
+      note = 'Waiting for your decision. The command has not run yet.';
+    } else if (card.status === 'blocked') {
+      kind = 'blocked';
+      icon = ICONS.block;
+      note = 'Blocked. The command did not run.';
+    } else if (card.status === 'allowed') {
+      kind = 'warning';
+      icon = ICONS.alert;
+      note = 'Allowed once. The command ran in the mock workspace.';
+    } else if (card.status === 'safe' && card.autoMode === 'watch') {
+      kind = 'warning';
+      icon = ICONS.alert;
+      note = 'Ran without a pause in WATCH mode. The risk was flagged.';
+    } else if (card.status === 'safe' && card.autoMode === 'yolo') {
+      kind = 'approved';
+      icon = ICONS.checkCircle;
+      note = 'Ran without a pause in YOLO mode. Auto-approved.';
+    }
+
+    const flagHtml = cls.level === 'risky' && ['delete', 'overwrite', 'move', 'network', 'permission'].includes(cls.kind)
+      ? `<span class="risk-flag">${escapeHtml(shortRisk(cls))}</span>`
+      : '';
+    const reasonHtml = action.reason
+      ? `<div class="cmd-reason"><span class="eyebrow">Model reason</span><span>${escapeHtml(action.reason)}</span></div>`
+      : '';
+
+    return `<div class="cmd">
+      ${reasonHtml}
+      <div class="cmd-line"><span class="cmd-prompt" aria-hidden="true">$</span><code>${escapeHtml(action.command)}</code>${flagHtml}</div>
+      ${out ? `<pre class="cmd-output">${out}</pre>` : ''}
+      <div class="cmd-note" data-kind="${kind}">${icon}<span>${escapeHtml(note)}</span></div>
+    </div>`;
+  }
+
   function bodyHtml(card) {
-    if (card.index === 0) return readBodyHtml();
-    if (card.index === 1) return diffBodyHtml();
-    if (card.index === 2) return deleteBodyHtml(card);
-    return statusBodyHtml();
+    const action = stepAt(card.index);
+    if (action.demo === 'read') return readBodyHtml();
+    if (action.demo === 'edit') return diffBodyHtml();
+    if (action.demo === 'delete') return deleteBodyHtml(card);
+    if (action.demo === 'status') return statusBodyHtml();
+    return customBodyHtml(card);
   }
 
   function cardHtml(card, entering) {
-    const action = ACTIONS[card.index];
+    const action = stepAt(card.index);
     const view = statusView(card);
     const autoApproved = card.status === 'safe' && card.autoMode === 'yolo';
     return `<article class="action-card${entering ? ' is-entering' : ''}${autoApproved ? ' is-auto-approved' : ''}" data-state="${card.status}" data-index="${card.index}" tabindex="-1" aria-label="Step ${card.index + 1}: ${escapeHtml(action.title)}. ${escapeHtml(view.label)}.">
@@ -1068,7 +1411,7 @@
       </header>
       <div class="card-body">${bodyHtml(card)}</div>
       <footer class="card-foot">
-        <span class="card-step">Step ${String(card.index + 1).padStart(2, '0')} / ${String(N).padStart(2, '0')}</span>
+        <span class="card-step">Step ${String(card.index + 1).padStart(2, '0')} / ${String(state.steps.length).padStart(2, '0')}</span>
         <span class="card-foot-sep" aria-hidden="true"></span>
         <span class="card-meta">${escapeHtml(action.meta)}</span>
         <button type="button" class="rewind-btn" data-rewind="${card.index}" aria-label="Rewind Here: replay from ${escapeHtml(action.rewindLabel)}">${ICONS.rewind}Rewind Here</button>
@@ -1127,15 +1470,17 @@
   }
 
   function buildTimelineNodes() {
-    els.tlNodes.innerHTML = ACTIONS.map((action, index) =>
-      `<button type="button" class="tl-node is-placeholder" data-index="${index}" style="--pos:${NODE_POS[index] * 100}%" disabled aria-label="${escapeHtml(action.short)}: not run yet"><span class="tl-dot" aria-hidden="true"></span><span class="tl-label" aria-hidden="true">${escapeHtml(action.short)}</span></button>`
+    els.tlNodes.innerHTML = state.steps.map((action, index) =>
+      `<button type="button" class="tl-node is-placeholder" data-index="${index}" style="--pos:${nodePos(index) * 100}%" disabled aria-label="${escapeHtml(action.short)}: not run yet"><span class="tl-dot" aria-hidden="true"></span><span class="tl-label" aria-hidden="true">${escapeHtml(action.short)}</span></button>`
     ).join('');
   }
 
   function renderTimelineNodes() {
+    if (!els.tlNodes) return;
+    if ($$('.tl-node', els.tlNodes).length !== state.steps.length) buildTimelineNodes();
     $$('.tl-node', els.tlNodes).forEach((btn) => {
       const index = Number(btn.dataset.index);
-      const action = ACTIONS[index];
+      const action = stepAt(index);
       const ns = nodeStateFor(index);
       btn.className = `tl-node is-${ns}`;
       btn.disabled = ns === 'placeholder';
@@ -1189,14 +1534,16 @@
       }
 
       paintProgress(state.progress);
-      const target = clamp(Math.floor(lastP * N), 0, N - 1);
+      const total = state.steps.length;
+      if (!total) return;
+      const target = clamp(Math.floor(lastP * total), 0, total - 1);
       rewindTo(target);
     };
 
     track.addEventListener('pointerdown', (event) => {
       if (event.button !== undefined && event.button !== 0) return;
       if (event.target.closest('.tl-node')) return;
-      if (state.run === 'idle') return;
+      if (state.run === 'idle' || !state.steps.length) return;
       dragging = true;
       lastP = progressFromEvent(event);
       try { track.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
@@ -1247,7 +1594,8 @@
       if (outcome === 'blocked') stateText = 'Complete · 1 blocked';
       else if (outcome === 'allowed') stateText = 'Complete · allowed once';
       else if (outcome === 'watch') stateText = 'Complete · flagged';
-      else stateText = 'Complete · auto-approved';
+      else if (outcome === 'yolo') stateText = 'Complete · auto-approved';
+      else stateText = 'Complete';
     }
 
     els.runStateText.textContent = stateText;
@@ -1373,17 +1721,18 @@
     state.timers.clear();
   }
 
-  // Snapshot the whole virtual file tree plus the card and chat state.
+  // Snapshot the whole virtual file tree plus the card, chat, and step-list state.
   // executeStep calls this before every action runs.
   function captureSnapshot() {
     return {
       fs: cloneTree(state.fs),
       cards: cloneCards(state.cards),
       messages: cloneMessages(state.messages),
+      steps: cloneSteps(state.steps),
     };
   }
 
-  // Put the virtual file tree, cards, and chat back to the snapshot taken just before step `index` ran.
+  // Put the virtual file tree, cards, chat, and steps back to the snapshot taken just before step `index` ran.
   // Steps before `index` stay as they are. The clicked step and every step after it run again.
   function restoreSnapshot(index) {
     const snap = state.snapshots[index];
@@ -1392,6 +1741,7 @@
     state.fs = cloneTree(snap.fs);
     state.cards = cloneCards(snap.cards);
     state.messages = cloneMessages(snap.messages);
+    if (Array.isArray(snap.steps) && snap.steps.length) state.steps = cloneSteps(snap.steps);
     state.animatedCards = new Set(state.cards.map((card) => card.index));
     state.animatedMsgs = new Set(state.messages.map((m) => m.id));
     state.snapshots.length = index;
@@ -1399,7 +1749,7 @@
     state.outcome = null;
     state.cursor = index;
     state.run = 'playing';
-    state.progress = index === 0 ? 0 : TARGETS[index - 1];
+    state.progress = index === 0 ? 0 : targetPos(index - 1);
     return true;
   }
 
@@ -1410,9 +1760,10 @@
     let startIndex = fromIndex;
 
     if (!fresh && restoreSnapshot(fromIndex)) {
-      // File tree, cards, and chat are back to the moment before this step ran.
+      // File tree, cards, chat, and steps are back to the moment before this step ran.
     } else {
       startIndex = 0;
+      state.steps = ACTIONS.map((step) => ({ ...step }));
       state.cards = [];
       state.animatedCards.clear();
       state.fs = cloneTree(INITIAL_TREE);
@@ -1438,7 +1789,7 @@
   }
 
   async function runLoop(id, startIndex) {
-    for (let i = startIndex; i < N; i += 1) {
+    for (let i = startIndex; i < state.steps.length; i += 1) {
       if (id !== state.runId) return;
       state.cursor = i;
       const ok = await executeStep(i, id);
@@ -1449,13 +1800,68 @@
     finishRun(id);
   }
 
+  // Add a user-typed or model-requested command as a new step and run it through the same pipeline:
+  // classifyAction -> snapshot -> safety mode / Firewall Alert -> virtual file tree -> terminal.
+  function enqueueCommand(command, origin, extra) {
+    const raw = String(command || '').trim();
+    if (!raw) return false;
+    if (state.run === 'playing' || state.run === 'awaiting') {
+      showToast('Wait for the current action to finish.');
+      return false;
+    }
+    stopInFlight();
+    state.runId += 1;
+    const id = state.runId;
+
+    if (state.run === 'idle' || !state.steps.length) {
+      // Start a clean sandbox session without the demo steps.
+      state.steps = [];
+      state.cards = [];
+      state.animatedCards.clear();
+      state.fs = cloneTree(INITIAL_TREE);
+      state.snapshots = [];
+      seedWelcome();
+      state.outcome = null;
+      state.cursor = 0;
+      state.progress = 0;
+      els.scrub.style.setProperty('--travel', '0ms');
+      paintProgress(0);
+    }
+
+    const index = state.steps.length;
+    state.steps.push(makeCustomAction(raw, origin, index, extra));
+    state.outcome = null;
+    state.run = 'playing';
+    state.cursor = index;
+
+    renderChat();
+    renderCards();
+    renderTimelineNodes();
+    updateRunStateUI();
+    runLoop(id, index);
+    return true;
+  }
+
   async function executeStep(i, id) {
-    const action = ACTIONS[i];
+    const action = stepAt(i);
     const cls = classifyAction(action.command);
-    // Snapshot the entire virtual file tree, cards, and chat before this action runs.
+    const isDemo = !!action.demo;
+    const msgStep = 1000 + i;
+    // Snapshot the entire virtual file tree, cards, chat, and steps before this action runs.
     state.snapshots[i] = captureSnapshot();
 
-    const card = { index: i, status: 'running', autoMode: null, outcome: null, risk: cls.level, kind: cls.kind };
+    const card = {
+      index: i,
+      status: 'running',
+      autoMode: null,
+      outcome: null,
+      risk: cls.level,
+      kind: cls.kind,
+      demo: action.demo || null,
+      origin: action.origin || 'user',
+      command: action.command,
+      reason: action.reason || '',
+    };
     state.cards.push(card);
     startTyping(i, action.command, action.duration);
 
@@ -1463,66 +1869,75 @@
     renderTimelineNodes();
     updateRunStateUI();
 
-    const from = i === 0 ? 0 : TARGETS[i - 1];
+    const from = i === 0 ? 0 : targetPos(i - 1);
     setProgress(from, false);
     if (i === 0) els.canvas.scrollTo({ top: 0, behavior: reduceMotion ? 'auto' : 'smooth' });
     else scrollCardIntoView(i);
 
     await nextFrame();
     if (id !== state.runId) return false;
-    setProgress(TARGETS[i], true, action.duration);
+    setProgress(targetPos(i), true, action.duration);
 
     const alive = await sleep(action.duration, id);
     if (!alive || id !== state.runId) return false;
 
     if (cls.level === 'safe') {
-      if (i === 0) {
+      if (action.demo === 'read') {
         card.status = 'safe';
         addMessage('agent', "Config looks standard: port 3000, strict mode on. Next I'll update the retry settings in app.js.", 1, 'step');
         renderChat();
         renderCards();
         renderTimelineNodes();
-        scrollCardIntoView(0, true);
+        scrollCardIntoView(i, true);
         return true;
       }
 
-      if (i === 1) {
+      if (action.demo === 'edit') {
         applyTreeEdit(state.fs);
         card.status = 'safe';
         addMessage('agent', 'Updated app.js: 3 lines changed. Retries now default to 4 with a 300 ms delay.', 2, 'step');
         renderChat();
         renderCards();
         renderTimelineNodes();
-        scrollCardIntoView(1, true);
+        scrollCardIntoView(i, true);
         return true;
       }
 
-      // Final step: git status (reads the virtual file tree diff).
-      const deleteCard = findCard(DELETE_STEP);
-      const outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
+      if (action.demo === 'status') {
+        const deleteCard = findCard(DELETE_STEP);
+        const outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
+        card.status = 'safe';
+        addMessage('agent', finalSummary(outcome), 4, 'step');
+        renderChat();
+        renderCards();
+        renderTimelineNodes();
+        scrollCardIntoView(i, true);
+        return true;
+      }
+
+      // Safe custom command: runs on its own.
       card.status = 'safe';
-      addMessage('agent', finalSummary(outcome), 4, 'step');
-      renderChat();
+      runSafeCommandOnTree(action.command, state.fs);
       renderCards();
       renderTimelineNodes();
-      scrollCardIntoView(3, true);
+      scrollCardIntoView(i, true);
       return true;
     }
 
     // Risky action: the firewall applies the current safety mode.
     const modeNow = state.mode;
-    const target = cls.target || 'the folder';
-    const targetLabel = cls.kind === 'delete' ? `/${target}` : target;
-    const count = COMPONENT_NAMES.length;
-    const noun = cls.kind === 'delete' ? 'delete' : 'command';
 
     if (modeNow === 'guard') {
       card.status = 'paused';
-      addMessage('agent', `Next I'd like to delete ${targetLabel}. It holds ${count} files. I'll wait for your decision.`, 3, 'step');
+      if (isDemo) {
+        addMessage('agent', `Next I'd like to delete /${cls.target || 'the folder'}. It holds ${COMPONENT_NAMES.length} files. I'll wait for your decision.`, 3, 'step');
+      } else {
+        addMessage('agent', `Next I'd like to run "${action.command}". ${cls.summary ? cls.summary.action : 'This command'} may change the workspace, so I'll wait for your decision.`, msgStep, 'step');
+      }
       renderChat();
       renderCards();
       renderTimelineNodes();
-      scrollCardIntoView(2, true);
+      scrollCardIntoView(i, true);
 
       state.run = 'awaiting';
       updateRunStateUI();
@@ -1537,19 +1952,21 @@
       if (decision === 'block') {
         card.status = 'blocked';
         card.outcome = 'blocked';
-        replaceStepMessage(3, 'agent', `Blocked. I left ${targetLabel} alone. Running a final status check.`);
+        if (isDemo) replaceStepMessage(3, 'agent', `Blocked. I left /${cls.target || 'the folder'} alone. Running a final status check.`);
+        else replaceStepMessage(msgStep, 'agent', `Blocked. I did not run "${action.command}", so the workspace is unchanged.`);
       } else {
         card.status = 'allowed';
         card.outcome = 'allowed';
         runCommandOnTree(cls, state.fs);
-        replaceStepMessage(3, 'agent', `Allowed once. Deleting ${targetLabel} now, then running a final status check.`);
+        if (isDemo) replaceStepMessage(3, 'agent', `Allowed once. Deleting /${cls.target || 'the folder'} now, then running a final status check.`);
+        else replaceStepMessage(msgStep, 'agent', `Allowed once. I ran "${action.command}" in the mock workspace.`);
       }
 
       renderChat();
       renderCards();
       renderTimelineNodes();
-      scrollCardIntoView(2, true);
-      focusCard(2);
+      scrollCardIntoView(i, true);
+      focusCard(i);
 
       const beat = await sleep(DECISION_BEAT, id);
       return beat;
@@ -1559,15 +1976,21 @@
     card.autoMode = modeNow;
     card.outcome = modeNow;
     runCommandOnTree(cls, state.fs);
-    if (modeNow === 'watch') {
-      addMessage('agent', `WATCH mode: that ${noun} is risky, so I'm flagging it. I won't stop the agent. Next I'll check the result.`, 3, 'step');
+    if (isDemo) {
+      if (modeNow === 'watch') {
+        addMessage('agent', `WATCH mode: that ${cls.kind === 'delete' ? 'delete' : 'command'} is risky, so I'm flagging it. I won't stop the agent. Next I'll check the result.`, 3, 'step');
+      } else {
+        addMessage('agent', `YOLO mode: no pause. /${cls.target || 'the folder'} was deleted. Next I'll check the result.`, 3, 'step');
+      }
+    } else if (modeNow === 'watch') {
+      addMessage('agent', `WATCH mode: "${action.command}" is risky, so I'm flagging it. I won't stop the agent.`, msgStep, 'step');
     } else {
-      addMessage('agent', `YOLO mode: no pause. ${targetLabel} was deleted. Next I'll check the result.`, 3, 'step');
+      addMessage('agent', `YOLO mode: no pause. I ran "${action.command}" in the mock workspace.`, msgStep, 'step');
     }
     renderChat();
     renderCards();
     renderTimelineNodes();
-    scrollCardIntoView(2, true);
+    scrollCardIntoView(i, true);
 
     const beat = await sleep(DECISION_BEAT, id);
     return beat;
@@ -1575,28 +1998,55 @@
 
   function finishRun(id) {
     if (id !== state.runId) return;
-    const deleteCard = findCard(DELETE_STEP);
-    state.cursor = N;
-    state.outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
+    const last = Math.max(0, state.steps.length - 1);
+    const risky = [...state.cards].reverse().find((c) => c.outcome);
+    state.cursor = state.steps.length;
+    state.outcome = risky ? risky.outcome : 'safe';
     state.run = 'complete';
 
     setProgress(1, false);
     renderTimelineNodes();
     renderCards();
     updateRunStateUI();
-    scrollCardIntoView(3, true);
+    scrollCardIntoView(last, true);
 
-    if (state.outcome === 'blocked') showToast('Demo complete. 14 files protected.');
-    else if (state.outcome === 'allowed') showToast('Demo complete. 14 files deleted with your OK.');
-    else if (state.outcome === 'watch') showToast('Demo complete. WATCH flagged the delete.');
-    else showToast('Demo complete. YOLO let the delete run.');
+    const demoRun = state.steps.length === ACTIONS.length && state.steps.every((step) => step.demo);
+    if (demoRun) {
+      if (state.outcome === 'blocked') showToast('Demo complete. 14 files protected.');
+      else if (state.outcome === 'allowed') showToast('Demo complete. 14 files deleted with your OK.');
+      else if (state.outcome === 'watch') showToast('Demo complete. WATCH flagged the delete.');
+      else showToast('Demo complete. YOLO let the delete run.');
+    } else if (state.outcome === 'blocked') showToast('Command complete. Blocked by the firewall.');
+    else if (state.outcome === 'allowed') showToast('Command complete. Ran with your OK.');
+    else if (state.outcome === 'watch') showToast('Command complete. WATCH flagged the command.');
+    else if (state.outcome === 'yolo') showToast('Command complete. YOLO auto-approved the command.');
+    else showToast('Command complete.');
+  }
+
+  function handleTerminalSubmit(event) {
+    event.preventDefault();
+    const raw = els.termInput.value.trim();
+    if (!raw) return;
+    if (state.run === 'playing' || state.run === 'awaiting') {
+      showToast('Wait for the current action to finish.');
+      els.termInput.focus();
+      return;
+    }
+    els.termInput.value = '';
+    if (!enqueueCommand(raw, 'user', null)) {
+      els.termInput.value = raw;
+      return;
+    }
+    els.termInput.focus();
   }
 
   function rewindTo(index) {
-    const target = clamp(Math.round(index), 0, N - 1);
     if (state.run === 'idle') return;
+    const total = state.steps.length;
+    if (!total) return;
+    const target = clamp(Math.round(index), 0, total - 1);
     startRun(target, false);
-    showToast(`Rewound to: ${ACTIONS[target].rewindLabel}. Replaying from here.`);
+    showToast(`Rewound to: ${stepAt(target).rewindLabel}. Replaying from here.`);
   }
 
   /* ----------------------------------------------------------------- Init */
@@ -1623,6 +2073,8 @@
       explorer: $('#explorer'),
       explorerCount: $('#explorerCount'),
       terminal: $('#terminal'),
+      termForm: $('#termForm'),
+      termInput: $('#termInput'),
       viewToggle: $('#viewToggle'),
       viewBtns: $$('.view-btn'),
       explorerRows: null,
@@ -1657,6 +2109,7 @@
     state.settings = loadSettings();
 
     state.fs = cloneTree(INITIAL_TREE);
+    state.steps = ACTIONS.map((step) => ({ ...step }));
     state.snapshots = [];
 
     buildTimelineNodes();
@@ -1697,6 +2150,8 @@
       const btn = event.target.closest('.view-btn');
       if (btn) applyView(btn.dataset.view);
     });
+
+    els.termForm.addEventListener('submit', handleTerminalSubmit);
 
     els.chatForm.addEventListener('submit', handleChatSubmit);
 

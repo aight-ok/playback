@@ -78,6 +78,10 @@
     nextMsgId: 1,
     animatedCards: new Set(),
     animatedMsgs: new Set(),
+    view: 'split', // feed | split | screen
+    typing: null, // { index, chars } while a running command streams into the mini-terminal
+    typers: new Set(), // active typewriter intervals
+    explorerLastDeleted: new Set(), // paths that were deleted last render, to animate files popping back in
   };
 
   let els = {};
@@ -685,7 +689,223 @@
       const target = cls.target || cls.rawTarget;
       if (target) tree[target] = `/* overwritten by: ${cls.command} */\n`;
     }
-    // Network, permission, sudo, and unknown commands do not change the mock file tree.
+      // Network, permission, sudo, and unknown commands do not change the mock file tree.
+  }
+
+  /* --------------------------------------- Simulated agent screen (Step 2C) */
+
+  const EXPLORER_FILES = ['config.json', 'app.js', ...COMPONENT_NAMES.map((name) => `${COMPONENT_DIR}/${name}.jsx`)];
+  const EXP_ICON_FILE = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8l-5-5Z"/><path d="M14 3v5h5"/></svg>';
+  const EXP_ICON_FOLDER = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>';
+
+  // Build the explorer rows once. updateExplorer only toggles classes on them,
+  // so CSS transitions and the "popped back in" animation can play.
+  function buildExplorer() {
+    if (!els.explorer) return;
+    const rows = [
+      { kind: 'file', name: 'config.json', path: 'config.json', depth: 0 },
+      { kind: 'file', name: 'app.js', path: 'app.js', depth: 0 },
+      { kind: 'folder', name: 'src', path: 'src', depth: 0 },
+      { kind: 'folder', name: 'components', path: COMPONENT_DIR, depth: 1 },
+      ...COMPONENT_NAMES.map((name) => ({ kind: 'file', name: `${name}.jsx`, path: `${COMPONENT_DIR}/${name}.jsx`, depth: 2 })),
+    ];
+    els.explorer.innerHTML = rows.map((r) => {
+      const icon = r.kind === 'folder' ? EXP_ICON_FOLDER : EXP_ICON_FILE;
+      const twisty = r.kind === 'folder' ? '<span class="exp-twisty" aria-hidden="true"></span>' : '';
+      const suffix = r.kind === 'folder' ? '/' : '';
+      return `<div class="explorer-row" role="listitem" data-kind="${r.kind}" data-path="${escapeHtml(r.path)}" style="--depth:${r.depth}">${twisty}<span class="exp-icon" aria-hidden="true">${icon}</span><span class="exp-name">${escapeHtml(r.name)}${suffix}</span><span class="exp-tag"></span></div>`;
+    }).join('');
+    els.explorerRows = new Map();
+    $$('.explorer-row', els.explorer).forEach((el) => {
+      els.explorerRows.set(el.dataset.path, { el, tag: $('.exp-tag', el) });
+    });
+  }
+
+  // Sync the explorer with the live virtual file tree and the restored action cards.
+  function updateExplorer() {
+    if (!els.explorerRows) return;
+    const tree = state.fs || {};
+    const total = EXPLORER_FILES.length;
+    const existing = EXPLORER_FILES.filter((p) => Object.prototype.hasOwnProperty.call(tree, p));
+    if (els.explorerCount) {
+      els.explorerCount.textContent = `${existing.length} of ${total} files`;
+      els.explorerCount.classList.toggle('is-alert', existing.length < total);
+    }
+
+    const readCard = findCard(0);
+    const editCard = findCard(1);
+    const modified = new Set(diffTree(INITIAL_TREE, tree).modified);
+    const prevDeleted = state.explorerLastDeleted || new Set();
+    const nowDeleted = new Set();
+
+    for (const [path, ref] of els.explorerRows) {
+      const { el, tag } = ref;
+      const isFolder = el.dataset.kind === 'folder';
+      el.classList.remove('is-read', 'is-edited', 'is-pulsing', 'is-deleted', 'is-modified', 'has-tag');
+      tag.textContent = '';
+
+      let gone = false;
+      if (isFolder) {
+        const initialCount = filesUnder(INITIAL_TREE, path).length;
+        const nowCount = filesUnder(tree, path).length;
+        gone = nowCount === 0;
+        if (gone) {
+          el.classList.remove('is-restored');
+          el.classList.add('is-deleted', 'has-tag');
+          tag.textContent = 'deleted';
+        } else if (nowCount < initialCount) {
+          el.classList.add('is-modified', 'has-tag');
+          tag.textContent = `${nowCount} left`;
+        }
+      } else {
+        const exists = Object.prototype.hasOwnProperty.call(tree, path);
+        gone = !exists;
+        if (gone) {
+          el.classList.remove('is-restored');
+          el.classList.add('is-deleted', 'has-tag');
+          tag.textContent = 'deleted';
+        } else if (path === 'app.js' && editCard) {
+          const running = editCard.status === 'running';
+          el.classList.add('is-edited', 'has-tag');
+          tag.textContent = modified.has('app.js') ? 'edited' : 'editing';
+          if (running) el.classList.add('is-pulsing');
+        } else if (path === 'config.json' && readCard) {
+          el.classList.add('is-read', 'has-tag');
+          tag.textContent = 'read';
+          if (readCard.status === 'running') el.classList.add('is-pulsing');
+        } else if (modified.has(path)) {
+          el.classList.add('is-modified', 'has-tag');
+          tag.textContent = 'M';
+        }
+      }
+
+      if (gone) nowDeleted.add(path);
+      else if (prevDeleted.has(path)) {
+        el.classList.remove('is-restored');
+        void el.offsetWidth; // restart the pop animation
+        el.classList.add('is-restored');
+      }
+    }
+
+    state.explorerLastDeleted = nowDeleted;
+  }
+
+  // Output under a command, built from the real virtual file tree.
+  function terminalOutputHtml(card) {
+    if (card.status === 'running') return '<span class="term-tone-muted">running…</span>';
+
+    if (card.index === 0) {
+      const content = state.fs['config.json'];
+      if (typeof content === 'string') return escapeHtml(content.replace(/\s+$/, ''));
+      return '<span class="term-tone-red">cat: config.json: No such file or directory</span>';
+    }
+
+    if (card.index === 1) {
+      const current = state.fs['app.js'] || '';
+      if (current.includes('maxRetries = 4')) {
+        return [
+          '<span class="term-tone-green">patched app.js</span>',
+          '  maxRetries   2 → 4',
+          '  retryDelay   500 → 300',
+          '  API_URL      http://localhost:3000 → https://api.acme.dev',
+        ].join('\n');
+      }
+      return '<span class="term-tone-muted">no changes applied</span>';
+    }
+
+    if (card.index === 2) {
+      const initialCount = filesUnder(INITIAL_TREE, COMPONENT_DIR).length;
+      const removed = filesUnder(INITIAL_TREE, COMPONENT_DIR).filter((p) => !Object.prototype.hasOwnProperty.call(state.fs, p)).length;
+      if (card.status === 'paused') return '<span class="term-tone-amber">paused · waiting for your decision in the Firewall Alert…</span>';
+      if (card.status === 'blocked') return `<span class="term-tone-green">blocked by firewall · ${initialCount - removed} files kept</span>`;
+      if (card.status === 'allowed') return `<span class="term-tone-red">removed ${removed} files in /src/components</span>`;
+      if (card.status === 'safe' && card.autoMode === 'watch') return `<span class="term-tone-amber">warning: risky command ran without a pause · ${removed} files removed</span>`;
+      if (card.status === 'safe' && card.autoMode === 'yolo') return `<span class="term-tone-blue">auto-approved · ${removed} files removed</span>`;
+      return '';
+    }
+
+    const diff = diffTree(INITIAL_TREE, state.fs);
+    const lines = [];
+    for (const path of diff.modified) lines.push(`<span class="git-mod"> M ${escapeHtml(path)}</span>`);
+    for (const path of diff.added) lines.push(`<span class="git-mod"> A ${escapeHtml(path)}</span>`);
+    const shown = diff.deleted.slice(0, 4);
+    for (const path of shown) lines.push(`<span class="git-del"> D ${escapeHtml(path)}</span>`);
+    const more = diff.deleted.length - shown.length;
+    if (more > 0) lines.push(`<span class="git-more"> D ${escapeHtml(COMPONENT_DIR)}/… (${more} more)</span>`);
+    if (!lines.length) return '<span class="term-tone-muted">nothing to commit, working tree clean</span>';
+    return lines.join('\n');
+  }
+
+  function renderTerminal() {
+    if (!els.terminal) return;
+    if (!state.cards.length) {
+      const hint = state.run === 'idle' ? 'Run the demo to watch commands here.' : 'Starting the agent…';
+      els.terminal.innerHTML = `<div class="term-idle"><span class="term-prompt" aria-hidden="true">$</span><span class="term-cursor" aria-hidden="true"></span></div><div class="term-hint">${escapeHtml(hint)}</div>`;
+      return;
+    }
+
+    const blocks = state.cards.map((card) => {
+      const command = ACTIONS[card.index].command;
+      const typing = card.status === 'running' && state.typing && state.typing.index === card.index;
+      const shown = typing ? command.slice(0, state.typing.chars) : command;
+      const cursor = typing ? '<span class="term-cursor" aria-hidden="true"></span>' : '';
+      const out = terminalOutputHtml(card);
+      return `<div class="term-block${typing ? ' is-typing' : ''}" data-index="${card.index}" data-state="${card.status}">
+        <div class="term-cmd"><span class="term-prompt" aria-hidden="true">$</span><code>${escapeHtml(shown)}</code>${cursor}</div>
+        ${out ? `<pre class="term-out">${out}</pre>` : ''}
+      </div>`;
+    }).join('');
+
+    els.terminal.innerHTML = blocks;
+    els.terminal.scrollTop = els.terminal.scrollHeight;
+  }
+
+  // Stream a command into the mini-terminal while its step is running.
+  function startTyping(index, command, duration) {
+    stopTyping();
+    state.typing = { index, chars: 0 };
+    const per = Math.max(18, Math.min(32, Math.floor((duration * 0.55) / Math.max(1, command.length))));
+    const timer = window.setInterval(() => {
+      if (!state.typing || state.typing.index !== index) {
+        window.clearInterval(timer);
+        state.typers.delete(timer);
+        return;
+      }
+      state.typing.chars = Math.min(command.length, state.typing.chars + 1);
+      const block = els.terminal && els.terminal.querySelector('.term-block.is-typing');
+      const code = block && block.querySelector('.term-cmd code');
+      if (code) code.textContent = command.slice(0, state.typing.chars);
+      if (state.typing.chars >= command.length) {
+        window.clearInterval(timer);
+        state.typers.delete(timer);
+        renderTerminal(); // add the "running…" line right after the command finishes typing
+      }
+    }, per);
+    state.typers.add(timer);
+  }
+
+  function stopTyping() {
+    for (const timer of state.typers) window.clearInterval(timer);
+    state.typers.clear();
+    state.typing = null;
+  }
+
+  // One call keeps the explorer and the mini-terminal in step with the rest of the UI.
+  function renderSim() {
+    if (!els.simScreen) return;
+    els.simScreen.dataset.activity = state.run;
+    updateExplorer();
+    renderTerminal();
+  }
+
+  function applyView(view, announce = true) {
+    if (!['feed', 'split', 'screen'].includes(view)) return;
+    state.view = view;
+    if (els.stageBody) els.stageBody.dataset.view = view;
+    els.viewBtns.forEach((btn) => btn.setAttribute('aria-pressed', btn.dataset.view === view ? 'true' : 'false'));
+    if (announce) {
+      showToast(view === 'feed' ? 'View: action feed' : view === 'screen' ? 'View: simulated screen' : 'View: feed and simulated screen');
+    }
   }
 
   /* ---------------------------------------------------------------- Cards */
@@ -864,6 +1084,7 @@
       return cardHtml(card, entering);
     }).join('');
     for (const card of state.cards) state.animatedCards.add(card.index);
+    renderSim();
   }
 
   function focusCard(index) {
@@ -874,6 +1095,7 @@
   }
 
   function scrollCardIntoView(index, nearest = false) {
+    if (els.stageBody && els.stageBody.dataset.view === 'screen') return;
     const el = els.feed.querySelector(`[data-index="${index}"]`);
     if (!el) return;
     const canvasRect = els.canvas.getBoundingClientRect();
@@ -1144,6 +1366,7 @@
 
   function stopInFlight() {
     cancelPendingDecision();
+    stopTyping();
     window.clearTimeout(chatReplyTimer);
     chatReplyTimer = 0;
     for (const timer of state.timers) window.clearTimeout(timer);
@@ -1234,6 +1457,7 @@
 
     const card = { index: i, status: 'running', autoMode: null, outcome: null, risk: cls.level, kind: cls.kind };
     state.cards.push(card);
+    startTyping(i, action.command, action.duration);
 
     renderCards();
     renderTimelineNodes();
@@ -1392,8 +1616,16 @@
       runBtnLabel: $('#runBtnLabel'),
       runBtnMeta: $('#runBtnMeta'),
       canvas: $('#canvas'),
+      stageBody: $('#stageBody'),
       feed: $('#feed'),
       emptyState: $('#emptyState'),
+      simScreen: $('#simScreen'),
+      explorer: $('#explorer'),
+      explorerCount: $('#explorerCount'),
+      terminal: $('#terminal'),
+      viewToggle: $('#viewToggle'),
+      viewBtns: $$('.view-btn'),
+      explorerRows: null,
       playBtn: $('#playBtn'),
       timeNow: $('#timeNow'),
       scrub: $('#scrub'),
@@ -1428,9 +1660,11 @@
     state.snapshots = [];
 
     buildTimelineNodes();
+    buildExplorer();
     seedWelcome();
     applyMode('guard', false);
     applyProviderUI();
+    applyView(window.innerWidth <= 900 ? 'feed' : 'split', false);
     renderChat();
     renderCards();
     renderTimelineNodes();
@@ -1457,6 +1691,11 @@
       const btn = event.target.closest('.tl-node');
       if (!btn || btn.disabled) return;
       rewindTo(Number(btn.dataset.index));
+    });
+
+    els.viewToggle.addEventListener('click', (event) => {
+      const btn = event.target.closest('.view-btn');
+      if (btn) applyView(btn.dataset.view);
     });
 
     els.chatForm.addEventListener('submit', handleChatSubmit);

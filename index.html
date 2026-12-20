@@ -99,6 +99,11 @@
             <span class="chip">mock repo</span>
           </div>
           <div class="stage-meta">
+            <div class="view-toggle" id="viewToggle" role="group" aria-label="Workspace view">
+              <button type="button" class="view-btn" data-view="feed" aria-pressed="false" title="Show only the action feed">Feed</button>
+              <button type="button" class="view-btn" data-view="split" aria-pressed="true" title="Show the feed and the simulated screen together">Split</button>
+              <button type="button" class="view-btn" data-view="screen" aria-pressed="false" title="Show only the simulated agent screen">Screen</button>
+            </div>
             <span class="mode-chip" id="modeChip" data-mode="guard" title="Current safety mode">
               <span class="chip-square" aria-hidden="true"></span>
               <span id="modeChipText">Guard</span>
@@ -110,6 +115,7 @@
           </div>
         </header>
 
+        <div class="stage-body" id="stageBody" data-view="split">
         <div class="canvas" id="canvas" tabindex="-1">
           <div class="canvas-decor" aria-hidden="true">
             <svg class="decor-cube decor-cube-a" viewBox="0 0 200 200" fill="none">
@@ -163,6 +169,30 @@
 
             <div class="feed" id="feed" aria-label="Agent actions"></div>
           </div>
+        </div>
+
+          <aside class="sim-screen" id="simScreen" data-activity="idle" aria-label="Simulated agent screen">
+            <header class="sim-head">
+              <span class="eyebrow">Simulated agent screen</span>
+              <span class="sim-live"><i class="sim-live-dot" aria-hidden="true"></i>Live synced</span>
+            </header>
+
+            <section class="sim-panel explorer-panel" aria-labelledby="explorerTitle">
+              <div class="sim-panel-head">
+                <span class="sim-panel-title" id="explorerTitle">Virtual File Explorer</span>
+                <span class="sim-panel-meta" id="explorerCount">16 files</span>
+              </div>
+              <div class="explorer" id="explorer" role="list" aria-label="Virtual file tree"></div>
+            </section>
+
+            <section class="sim-panel terminal-panel" aria-labelledby="terminalTitle">
+              <div class="sim-panel-head">
+                <span class="sim-panel-title" id="terminalTitle">Live Mini-Terminal</span>
+                <span class="sim-panel-meta">acme-storefront</span>
+              </div>
+              <div class="terminal" id="terminal" role="log" aria-live="polite" aria-label="Terminal output"></div>
+            </section>
+          </aside>
         </div>
       </section>
 

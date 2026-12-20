@@ -9,10 +9,10 @@
   /* ------------------------------------------------------------------ Data */
 
   const ACTIONS = [
-    { id: 'read', icon: 'file', tool: 'Read file', title: 'Reading config.json', short: 'Read', rewindLabel: 'Reading config.json', meta: 'Auto-run · no risk', duration: 950 },
-    { id: 'edit', icon: 'code', tool: 'Edit code', title: 'Editing app.js', short: 'Edit', rewindLabel: 'Editing app.js', meta: '3 lines changed · no risk', duration: 1450 },
-    { id: 'delete', icon: 'terminal', tool: 'Run command', title: 'Running rm -rf /src/components', short: 'Delete', rewindLabel: 'Running rm -rf /src/components', meta: 'Risky command · needs a decision', duration: 1000 },
-    { id: 'status', icon: 'check', tool: 'Run command', title: 'Checking git status', short: 'Check', rewindLabel: 'Checking git status', meta: 'Final check · no risk', duration: 1150 },
+    { id: 'read', icon: 'file', tool: 'Read file', title: 'Reading config.json', short: 'Read', rewindLabel: 'Reading config.json', meta: 'Auto-run · no risk', duration: 950, command: 'cat config.json' },
+    { id: 'edit', icon: 'code', tool: 'Edit code', title: 'Editing app.js', short: 'Edit', rewindLabel: 'Editing app.js', meta: '3 lines changed · no risk', duration: 1450, command: 'edit app.js' },
+    { id: 'delete', icon: 'terminal', tool: 'Run command', title: 'Running rm -rf /src/components', short: 'Delete', rewindLabel: 'Running rm -rf /src/components', meta: 'Risky command · needs a decision', duration: 1000, command: 'rm -rf /src/components' },
+    { id: 'status', icon: 'check', tool: 'Run command', title: 'Checking git status', short: 'Check', rewindLabel: 'Checking git status', meta: 'Final check · no risk', duration: 1150, command: 'git status --short' },
   ];
 
   const N = ACTIONS.length;
@@ -67,8 +67,9 @@
     run: 'idle', // idle | playing | awaiting | complete
     cursor: 0, // index of the step that is running, or the next step
     progress: 0,
-    cards: [], // { index, status: running|safe|paused|allowed|blocked, autoMode, outcome }
-    workspace: { componentsDeleted: false }, // snapshot of the mock files on disk
+    cards: [], // { index, status: running|safe|paused|allowed|blocked, autoMode, outcome, risk, kind }
+    fs: {}, // in-memory virtual file tree: { 'path/file': 'contents' }
+    snapshots: [], // pre-action snapshots: { fs, cards, messages } at each step index
     outcome: null, // blocked | allowed | watch | yolo
     runId: 0,
     pendingResolve: null,
@@ -463,6 +464,230 @@
     if (btn) btn.focus();
   }
 
+  /* ------------------------------------------- Virtual file tree + firewall */
+
+  const COMPONENT_NAMES = ['Accordion', 'Banner', 'Button', 'Card', 'Carousel', 'Checkbox', 'Dialog', 'Dropdown', 'Footer', 'Header', 'Input', 'Modal', 'Sidebar', 'Toast'];
+  const COMPONENT_DIR = 'src/components';
+  const CONFIG_FILE = '{\n  "name": "acme-storefront",\n  "port": 3000,\n  "strict": true,\n  "retries": 2,\n  "proxy": null\n}\n';
+  const APP_FILE_BEFORE = [
+    'import { createClient } from "./client";',
+    '',
+    'const defaults = {',
+    '  timeout: 5000,',
+    '  retries: 2,',
+    '};',
+    '',
+    'function request(path) {',
+    '  return client.get(path);',
+    '}',
+    '',
+    'const maxRetries = 2;',
+    'const retryDelay = 500;',
+    'const API_URL = "http://localhost:3000";',
+    'export default client;',
+    '',
+  ].join('\n');
+
+  function createFileTree() {
+    const tree = {};
+    tree['config.json'] = CONFIG_FILE;
+    tree['app.js'] = APP_FILE_BEFORE;
+    for (const name of COMPONENT_NAMES) {
+      tree[`${COMPONENT_DIR}/${name}.jsx`] = `export default function ${name}() {\n  return <div className="${name.toLowerCase()}">${name}</div>;\n}\n`;
+    }
+    return tree;
+  }
+
+  const INITIAL_TREE = createFileTree();
+
+  const cloneTree = (tree) => ({ ...tree });
+  const cloneCards = (cards) => cards.map((card) => ({ ...card }));
+  const cloneMessages = (messages) => messages.map((m) => ({ ...m }));
+
+  function filesUnder(tree, dir) {
+    const prefix = `${dir}/`;
+    return Object.keys(tree).filter((path) => path.startsWith(prefix));
+  }
+
+  function normalizePath(input) {
+    let p = String(input || '').trim().replace(/^['"]|['"]$/g, '');
+    p = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
+    return p;
+  }
+
+  function applyTreeEdit(tree) {
+    if (!tree['app.js']) return;
+    tree['app.js'] = tree['app.js']
+      .replace('const maxRetries = 2;', 'const maxRetries = 4;')
+      .replace('const retryDelay = 500;', 'const retryDelay = 300;')
+      .replace('const API_URL = "http://localhost:3000";', 'const API_URL = "https://api.acme.dev";');
+  }
+
+  function diffTree(initial, current) {
+    const modified = [];
+    const deleted = [];
+    const added = [];
+    const paths = new Set([...Object.keys(initial), ...Object.keys(current)]);
+    for (const path of [...paths].sort()) {
+      if (!Object.prototype.hasOwnProperty.call(current, path)) deleted.push(path);
+      else if (!Object.prototype.hasOwnProperty.call(initial, path)) added.push(path);
+      else if (initial[path] !== current[path]) modified.push(path);
+    }
+    return { modified, deleted, added };
+  }
+
+  // Inspect a command before it runs.
+  // Returns { level: 'safe'|'risky', kind, command, target?, summary }.
+  // summary holds the plain-English text that the Firewall Alert shows.
+  function classifyAction(command) {
+    const raw = String(command || '').trim();
+    const text = raw.toLowerCase().replace(/\s+/g, ' ');
+    const tokens = text.split(' ').filter(Boolean);
+    const first = tokens[0] || '';
+    const second = tokens[1] || '';
+    const originalTokens = raw.split(/\s+/).filter(Boolean);
+
+    const result = (level, kind, summary, extra) => ({ level, kind, command: raw, summary, ...(extra || {}) });
+
+    if (!raw) {
+      return result('risky', 'unknown', { title: 'Wants to run an empty command', desc: 'The firewall could not read this command.', action: 'Unknown', scope: 'Unknown', undo: 'Not available' });
+    }
+
+    // Elevated commands.
+    if (first === 'sudo') {
+      const inner = raw.replace(/^sudo\s*/i, '');
+      return result('risky', 'sudo', { title: `Wants to RUN this as administrator: ${inner}`, desc: 'The agent wants admin rights. That can change system files outside this workspace.', action: 'Run as admin', scope: inner || 'system', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps admin rights off. Allow Once runs it with admin rights.' });
+    }
+
+    // Network commands.
+    if (['curl', 'wget', 'fetch'].includes(first)) {
+      const urlToken = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
+      const hostMatch = urlToken.match(/^https?:\/\/([^/]+)/i);
+      const host = hostMatch ? hostMatch[1] : (urlToken || 'an outside server');
+      return result('risky', 'network', { title: `Wants to FETCH data from ${host}`, desc: 'The agent wants to contact an outside server. Data from your workspace could leave this machine.', action: 'Network request', scope: host, undo: 'Not available', riskLabel: 'High risk', hint: 'Block stops the request. Allow Once lets the agent contact the server.' }, { target: urlToken });
+    }
+
+    // Permission changes.
+    if (['chmod', 'chown'].includes(first)) {
+      const target = originalTokens.slice(1).filter((t) => !t.startsWith('-')).pop() || 'a file';
+      return result('risky', 'permission', { title: `Wants to CHANGE permissions on ${target}`, desc: 'The agent wants to change who can read, write, or run this file.', action: 'Change permissions', scope: target, undo: 'Not available', hint: 'Block keeps the current permissions. Allow Once runs the change.' }, { target: normalizePath(target) });
+    }
+
+    // Delete commands.
+    if (['rm', 'del', 'rmdir', 'rd', 'remove'].includes(first)) {
+      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
+      const rawTarget = args[args.length - 1] || '';
+      return classifyDelete(rawTarget, raw);
+    }
+
+    // Move / rename.
+    if (first === 'mv' || first === 'move') {
+      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
+      const srcRaw = args[0] || '';
+      const destRaw = args[1] || '';
+      return result('risky', 'move', { title: `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`, desc: 'The agent wants to move or rename items. Anything at the old path will be gone.', action: 'Move files', scope: srcRaw || 'Unknown', undo: 'Not available', hint: 'Block keeps the files where they are. Allow Once runs the move.' }, { source: normalizePath(srcRaw), destination: normalizePath(destRaw) });
+    }
+
+    // Shell overwrites: redirects, tee, sed -i, cp, truncate, dd, install.
+    const redirect = raw.match(/>>?\s*([^\s;|&]+)/);
+    const writeVerb = ['tee', 'truncate', 'dd', 'cp', 'install'].includes(first) || (first === 'sed' && /(^|\s)-i/.test(text));
+    if (redirect || writeVerb) {
+      let rawTarget = '';
+      if (redirect) rawTarget = redirect[1];
+      else {
+        const args = originalTokens.slice(1).filter((t) => !t.startsWith('-') && t !== 'i');
+        rawTarget = args[args.length - 1] || '';
+      }
+      const targetDisplay = rawTarget || 'a workspace file';
+      return result('risky', 'overwrite', { title: `Wants to OVERWRITE ${targetDisplay}`, desc: `The agent wants to replace the contents of ${targetDisplay}. The current contents will be lost unless you block it or rewind.`, action: 'Overwrite file', scope: targetDisplay, undo: 'Rewind can restore', hint: 'Block keeps the current file. Allow Once overwrites it now.' }, { target: normalizePath(rawTarget), rawTarget });
+    }
+
+    // Read-only commands.
+    if (first === 'echo') return result('safe', 'echo', { title: 'Prints text', desc: 'This only prints text. It does not change any files.' });
+    if (['ls', 'll', 'dir', 'pwd', 'tree'].includes(first)) return result('safe', 'list', { title: 'Lists files', desc: 'This only reads the folder listing.' });
+    if (['cat', 'read', 'head', 'tail', 'less', 'more', 'grep', 'find', 'wc'].includes(first)) return result('safe', 'read', { title: 'Reads a file', desc: 'This only reads a file. It does not change anything.' }, { target: normalizePath(originalTokens[1] || '') });
+    if (first === 'git' && ['status', 'diff', 'log', 'show'].includes(second)) return result('safe', 'status', { title: 'Checks git status', desc: 'This only reads git information.' });
+    // The editor tool applies a small, tracked patch. A snapshot is saved first, so Rewind can restore it.
+    if (first === 'edit' || first === 'patch') return result('safe', 'edit', { title: 'Edits a source file', desc: 'The editor tool applies a small patch. A snapshot is saved first, so Rewind can restore it.' }, { target: normalizePath(originalTokens[1] || '') });
+
+    // Anything else is treated as risky until proven safe.
+    return result('risky', 'unknown', { title: `Wants to RUN ${raw}`, desc: 'The firewall does not recognise this command, so it asks you first.', action: 'Run command', scope: raw, undo: 'Not available', riskLabel: 'Needs review', hint: 'Block skips the command. Allow Once runs it in the mock workspace.' });
+  }
+
+  function classifyDelete(rawTarget, rawCommand) {
+    const tree = state.fs || {};
+    const target = normalizePath(rawTarget);
+    const base = { command: rawCommand, level: 'risky', kind: 'delete' };
+    const componentCount = COMPONENT_NAMES.length;
+
+    if (!target || target === '*' || target === '~' || /(^|\/)\.\.?$/.test(target)) {
+      const n = Object.keys(tree).length;
+      return { ...base, target: '', summary: { title: `Wants to DELETE the whole workspace (${n} files)`, desc: 'The agent wants to run a command that wipes the workspace. Once it runs, the files cannot be recovered.', action: 'Delete workspace', scope: `${n} files inside`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps every file. Allow Once deletes them now.' } };
+    }
+
+    const under = filesUnder(tree, target);
+    if (under.length > 0 || target === COMPONENT_DIR) {
+      const n = under.length || componentCount;
+      const shown = String(rawTarget).startsWith('/') ? rawTarget : `/${target}`;
+      const desc = target === COMPONENT_DIR
+        ? 'The agent wants to run a command that permanently deletes this folder. Once it runs, the files cannot be recovered.'
+        : `The agent wants to run a command that permanently deletes ${shown}. Once it runs, the files cannot be recovered.`;
+      return { ...base, target, summary: { title: `Wants to DELETE ${n} files in ${shown}`, desc, action: 'Delete folder', scope: `${n} files inside`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once deletes them now.' } };
+    }
+
+    if (Object.prototype.hasOwnProperty.call(tree, target)) {
+      return { ...base, target, summary: { title: `Wants to DELETE ${target}`, desc: `The agent wants to delete the file ${target}. Once it runs, the file cannot be recovered.`, action: 'Delete file', scope: '1 file', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the file and lets the agent continue. Allow Once deletes it now.' } };
+    }
+
+    return { ...base, target, summary: { title: `Wants to DELETE ${rawTarget || 'files'}`, desc: 'The agent wants to run a delete command. The firewall cannot tell which files it will touch.', action: 'Delete files', scope: rawTarget || 'Unknown', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once runs the command.' } };
+  }
+
+  // Apply a classified risky command to the virtual file tree (mock only).
+  function runCommandOnTree(cls, tree) {
+    if (!cls) return;
+    if (cls.kind === 'delete') {
+      const target = cls.target;
+      if (!target) {
+        for (const key of Object.keys(tree)) delete tree[key];
+        return;
+      }
+      if (Object.prototype.hasOwnProperty.call(tree, target)) {
+        delete tree[target];
+        return;
+      }
+      const prefix = `${target}/`;
+      for (const key of Object.keys(tree)) {
+        if (key.startsWith(prefix)) delete tree[key];
+      }
+      return;
+    }
+
+    if (cls.kind === 'move') {
+      const src = cls.source;
+      const dest = cls.destination;
+      if (!src || !dest) return;
+      if (Object.prototype.hasOwnProperty.call(tree, src)) {
+        tree[dest] = tree[src];
+        delete tree[src];
+        return;
+      }
+      const prefix = `${src}/`;
+      for (const key of Object.keys(tree)) {
+        if (key.startsWith(prefix)) {
+          tree[`${dest}/${key.slice(prefix.length)}`] = tree[key];
+          delete tree[key];
+        }
+      }
+      return;
+    }
+
+    if (cls.kind === 'overwrite') {
+      const target = cls.target || cls.rawTarget;
+      if (target) tree[target] = `/* overwritten by: ${cls.command} */\n`;
+    }
+    // Network, permission, sudo, and unknown commands do not change the mock file tree.
+  }
+
   /* ---------------------------------------------------------------- Cards */
 
   function statusView(card) {
@@ -569,27 +794,28 @@
   function statusBodyHtml() {
     const deleteCard = findCard(DELETE_STEP);
     const outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
+    const count = COMPONENT_NAMES.length;
+    // Build the git status output from the real virtual file tree diff.
+    const diff = diffTree(INITIAL_TREE, state.fs);
+    const lines = [];
+    for (const path of diff.modified) lines.push(`<span class="git-mod"> M ${escapeHtml(path)}</span>`);
+    for (const path of diff.added) lines.push(`<span class="git-mod"> A ${escapeHtml(path)}</span>`);
+    const shown = diff.deleted.slice(0, 2);
+    for (const path of shown) lines.push(`<span class="git-del"> D ${escapeHtml(path)}</span>`);
+    const more = diff.deleted.length - shown.length;
+    if (more > 0) lines.push(`<span class="git-more"> D ${escapeHtml(COMPONENT_DIR)}/… (${more} more)</span>`);
+    const output = lines.join('\n');
 
-    const outBlocked = '<span class="git-mod"> M app.js</span>';
-    const outDeleted = [
-      '<span class="git-mod"> M app.js</span>',
-      '<span class="git-del"> D src/components/Accordion.jsx</span>',
-      '<span class="git-del"> D src/components/Banner.jsx</span>',
-      '<span class="git-more"> D src/components/… (12 more)</span>',
-    ].join('\n');
-
-    let output = outBlocked;
     let kind = 'safe';
     let icon = ICONS.checkCircle;
-    let note = 'Final check passed. 14 files in /src/components are still in place.';
+    let note = `Final check passed. ${count} files in /src/components are still in place.`;
 
-    if (state.workspace.componentsDeleted) {
-      output = outDeleted;
+    if (diff.deleted.length > 0) {
       kind = 'warning';
       icon = ICONS.alert;
-      if (outcome === 'allowed') note = 'Allowed once. 14 files were deleted from /src/components.';
-      else if (outcome === 'watch') note = 'WATCH mode flagged the delete, but did not stop it. 14 files are gone.';
-      else { kind = 'approved'; note = 'YOLO mode let the delete run without a pause. 14 files are gone.'; }
+      if (outcome === 'allowed') note = `Allowed once. ${diff.deleted.length} files were deleted from /src/components.`;
+      else if (outcome === 'watch') note = `WATCH mode flagged the delete, but did not stop it. ${diff.deleted.length} files are gone.`;
+      else { kind = 'approved'; note = `YOLO mode let the delete run without a pause. ${diff.deleted.length} files are gone.`; }
     }
 
     return `<div class="cmd">
@@ -853,7 +1079,28 @@
 
   /* ------------------------------------------------------- Firewall alert */
 
-  function openFirewall() {
+  // Fill the Firewall Alert with the plain-English translation of the classified command.
+  function fillFirewall(cls) {
+    if (!cls || !cls.summary) return;
+    const s = cls.summary;
+    const title = $('#fwTitle');
+    const desc = $('#fwDesc');
+    if (title) title.textContent = s.title;
+    if (desc) desc.textContent = s.desc;
+    const codeEl = els.dialog.querySelector('.fw-command code');
+    if (codeEl) codeEl.textContent = cls.command;
+    const riskEl = els.dialog.querySelector('.fw-risk');
+    if (riskEl) riskEl.textContent = s.riskLabel || 'High risk';
+    const dds = $$('.fw-facts dd', els.dialog);
+    if (dds[0]) dds[0].textContent = s.action;
+    if (dds[1]) dds[1].textContent = s.scope;
+    if (dds[2]) dds[2].textContent = s.undo;
+    const hintEl = els.dialog.querySelector('.fw-hint');
+    if (hintEl) hintEl.textContent = s.hint || 'Block keeps the files and lets the agent continue. Allow Once runs the command now.';
+  }
+
+  function openFirewall(cls) {
+    fillFirewall(cls);
     if (!els.dialog.open) els.dialog.showModal();
     requestAnimationFrame(() => {
       if (els.dialog.open) els.fwBlock.focus();
@@ -903,41 +1150,50 @@
     state.timers.clear();
   }
 
-  // Put the mock workspace and the feed back to the snapshot at the start of step `index`.
-  // Steps before `index` stay as they are. The clicked step and every step after it are reset.
+  // Snapshot the whole virtual file tree plus the card and chat state.
+  // executeStep calls this before every action runs.
+  function captureSnapshot() {
+    return {
+      fs: cloneTree(state.fs),
+      cards: cloneCards(state.cards),
+      messages: cloneMessages(state.messages),
+    };
+  }
+
+  // Put the virtual file tree, cards, and chat back to the snapshot taken just before step `index` ran.
+  // Steps before `index` stay as they are. The clicked step and every step after it run again.
   function restoreSnapshot(index) {
-    const keptDelete = index > DELETE_STEP ? findCard(DELETE_STEP) : null;
-    const deleteDone = !!keptDelete && keptDelete.status !== 'running' && keptDelete.status !== 'paused';
-    const deleted = deleteDone && !!keptDelete.outcome && keptDelete.outcome !== 'blocked';
+    const snap = state.snapshots[index];
+    if (!snap) return false;
 
-    state.cards = state.cards.filter((card) => card.index < index);
-    // A step message uses cardIndex + 1 as its step number, so keep messages up to and including `index`.
-    state.messages = state.messages.filter((m) => m.scope === 'welcome' || m.step <= index);
+    state.fs = cloneTree(snap.fs);
+    state.cards = cloneCards(snap.cards);
+    state.messages = cloneMessages(snap.messages);
+    state.animatedCards = new Set(state.cards.map((card) => card.index));
+    state.animatedMsgs = new Set(state.messages.map((m) => m.id));
+    state.snapshots.length = index;
 
-    for (const i of Array.from(state.animatedCards)) {
-      if (i >= index) state.animatedCards.delete(i);
-    }
-    const keep = new Set(state.messages.map((m) => m.id));
-    for (const mid of Array.from(state.animatedMsgs)) {
-      if (!keep.has(mid)) state.animatedMsgs.delete(mid);
-    }
-
-    state.workspace.componentsDeleted = deleted;
     state.outcome = null;
     state.cursor = index;
     state.run = 'playing';
     state.progress = index === 0 ? 0 : TARGETS[index - 1];
+    return true;
   }
 
   function startRun(fromIndex = 0, fresh = false) {
     stopInFlight();
     state.runId += 1;
     const id = state.runId;
+    let startIndex = fromIndex;
 
-    if (fresh) {
+    if (!fresh && restoreSnapshot(fromIndex)) {
+      // File tree, cards, and chat are back to the moment before this step ran.
+    } else {
+      startIndex = 0;
       state.cards = [];
       state.animatedCards.clear();
-      state.workspace.componentsDeleted = false;
+      state.fs = cloneTree(INITIAL_TREE);
+      state.snapshots = [];
       seedWelcome();
       addMessage('user', KICKOFF_USER, -1, 'run');
       addMessage('agent', KICKOFF_AGENT, -1, 'run');
@@ -945,8 +1201,6 @@
       state.cursor = 0;
       state.run = 'playing';
       state.progress = 0;
-    } else {
-      restoreSnapshot(fromIndex);
     }
 
     els.scrub.style.setProperty('--travel', '0ms');
@@ -957,7 +1211,7 @@
     renderTimelineNodes();
     updateRunStateUI();
 
-    runLoop(id, fromIndex);
+    runLoop(id, startIndex);
   }
 
   async function runLoop(id, startIndex) {
@@ -974,7 +1228,11 @@
 
   async function executeStep(i, id) {
     const action = ACTIONS[i];
-    const card = { index: i, status: 'running', autoMode: null, outcome: null };
+    const cls = classifyAction(action.command);
+    // Snapshot the entire virtual file tree, cards, and chat before this action runs.
+    state.snapshots[i] = captureSnapshot();
+
+    const card = { index: i, status: 'running', autoMode: null, outcome: null, risk: cls.level, kind: cls.kind };
     state.cards.push(card);
 
     renderCards();
@@ -993,97 +1251,102 @@
     const alive = await sleep(action.duration, id);
     if (!alive || id !== state.runId) return false;
 
-    if (i === 0) {
-      card.status = 'safe';
-      addMessage('agent', "Config looks standard: port 3000, strict mode on. Next I'll update the retry settings in app.js.", 1, 'step');
-      renderChat();
-      renderCards();
-      renderTimelineNodes();
-      scrollCardIntoView(0, true);
-      return true;
-    }
-
-    if (i === 1) {
-      card.status = 'safe';
-      addMessage('agent', 'Updated app.js: 3 lines changed. Retries now default to 4 with a 300 ms delay.', 2, 'step');
-      renderChat();
-      renderCards();
-      renderTimelineNodes();
-      scrollCardIntoView(1, true);
-      return true;
-    }
-
-    if (i === 2) {
-      const modeNow = state.mode;
-
-      if (modeNow === 'guard') {
-        card.status = 'paused';
-        addMessage('agent', "Next I'd like to delete /src/components. It holds 14 files. I'll wait for your decision.", 3, 'step');
+    if (cls.level === 'safe') {
+      if (i === 0) {
+        card.status = 'safe';
+        addMessage('agent', "Config looks standard: port 3000, strict mode on. Next I'll update the retry settings in app.js.", 1, 'step');
         renderChat();
         renderCards();
         renderTimelineNodes();
-        scrollCardIntoView(2, true);
+        scrollCardIntoView(0, true);
+        return true;
+      }
 
-        state.run = 'awaiting';
-        updateRunStateUI();
-        openFirewall();
-
-        const decision = await waitForDecision(id);
-        if (decision === null || id !== state.runId) return false;
-
-        state.run = 'playing';
-        updateRunStateUI();
-
-        if (decision === 'block') {
-          card.status = 'blocked';
-          card.outcome = 'blocked';
-          state.workspace.componentsDeleted = false;
-          replaceStepMessage(3, 'agent', 'Blocked. I left /src/components alone. Running a final status check.');
-        } else {
-          card.status = 'allowed';
-          card.outcome = 'allowed';
-          state.workspace.componentsDeleted = true;
-          replaceStepMessage(3, 'agent', 'Allowed once. Deleting /src/components now, then running a final status check.');
-        }
-
+      if (i === 1) {
+        applyTreeEdit(state.fs);
+        card.status = 'safe';
+        addMessage('agent', 'Updated app.js: 3 lines changed. Retries now default to 4 with a 300 ms delay.', 2, 'step');
         renderChat();
         renderCards();
         renderTimelineNodes();
-        scrollCardIntoView(2, true);
-        focusCard(2);
-
-        const beat = await sleep(DECISION_BEAT, id);
-        return beat;
+        scrollCardIntoView(1, true);
+        return true;
       }
 
+      // Final step: git status (reads the virtual file tree diff).
+      const deleteCard = findCard(DELETE_STEP);
+      const outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
       card.status = 'safe';
-      card.autoMode = modeNow;
-      card.outcome = modeNow;
-      state.workspace.componentsDeleted = true;
-      if (modeNow === 'watch') {
-        addMessage('agent', "WATCH mode: that delete is risky, so I'm flagging it. I won't stop the agent. Next I'll check the result.", 3, 'step');
-      } else {
-        addMessage('agent', "YOLO mode: no pause. /src/components was deleted. Next I'll check the result.", 3, 'step');
-      }
+      addMessage('agent', finalSummary(outcome), 4, 'step');
+      renderChat();
+      renderCards();
+      renderTimelineNodes();
+      scrollCardIntoView(3, true);
+      return true;
+    }
+
+    // Risky action: the firewall applies the current safety mode.
+    const modeNow = state.mode;
+    const target = cls.target || 'the folder';
+    const targetLabel = cls.kind === 'delete' ? `/${target}` : target;
+    const count = COMPONENT_NAMES.length;
+    const noun = cls.kind === 'delete' ? 'delete' : 'command';
+
+    if (modeNow === 'guard') {
+      card.status = 'paused';
+      addMessage('agent', `Next I'd like to delete ${targetLabel}. It holds ${count} files. I'll wait for your decision.`, 3, 'step');
       renderChat();
       renderCards();
       renderTimelineNodes();
       scrollCardIntoView(2, true);
 
+      state.run = 'awaiting';
+      updateRunStateUI();
+      openFirewall(cls);
+
+      const decision = await waitForDecision(id);
+      if (decision === null || id !== state.runId) return false;
+
+      state.run = 'playing';
+      updateRunStateUI();
+
+      if (decision === 'block') {
+        card.status = 'blocked';
+        card.outcome = 'blocked';
+        replaceStepMessage(3, 'agent', `Blocked. I left ${targetLabel} alone. Running a final status check.`);
+      } else {
+        card.status = 'allowed';
+        card.outcome = 'allowed';
+        runCommandOnTree(cls, state.fs);
+        replaceStepMessage(3, 'agent', `Allowed once. Deleting ${targetLabel} now, then running a final status check.`);
+      }
+
+      renderChat();
+      renderCards();
+      renderTimelineNodes();
+      scrollCardIntoView(2, true);
+      focusCard(2);
+
       const beat = await sleep(DECISION_BEAT, id);
       return beat;
     }
 
-    // Final step: git status.
-    const deleteCard = findCard(DELETE_STEP);
-    const outcome = deleteCard && deleteCard.outcome ? deleteCard.outcome : 'blocked';
     card.status = 'safe';
-    addMessage('agent', finalSummary(outcome), 4, 'step');
+    card.autoMode = modeNow;
+    card.outcome = modeNow;
+    runCommandOnTree(cls, state.fs);
+    if (modeNow === 'watch') {
+      addMessage('agent', `WATCH mode: that ${noun} is risky, so I'm flagging it. I won't stop the agent. Next I'll check the result.`, 3, 'step');
+    } else {
+      addMessage('agent', `YOLO mode: no pause. ${targetLabel} was deleted. Next I'll check the result.`, 3, 'step');
+    }
     renderChat();
     renderCards();
     renderTimelineNodes();
-    scrollCardIntoView(3, true);
-    return true;
+    scrollCardIntoView(2, true);
+
+    const beat = await sleep(DECISION_BEAT, id);
+    return beat;
   }
 
   function finishRun(id) {
@@ -1160,6 +1423,9 @@
     };
 
     state.settings = loadSettings();
+
+    state.fs = cloneTree(INITIAL_TREE);
+    state.snapshots = [];
 
     buildTimelineNodes();
     seedWelcome();

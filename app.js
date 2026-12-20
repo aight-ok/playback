@@ -28,7 +28,7 @@
 
   const PROVIDERS = {
     mock: { label: 'Mock', defaultModel: '' },
-    gemini: { label: 'Gemini', defaultModel: 'gemini-2.5-flash' },
+    gemini: { label: 'Gemini', defaultModel: 'gemini-3.5-flash-lite' },
     openai: { label: 'OpenAI', defaultModel: 'gpt-4o-mini' },
     anthropic: { label: 'Anthropic', defaultModel: 'claude-3-5-haiku-latest' },
   };
@@ -42,7 +42,7 @@
     '```action',
     '{"cmd": "ls", "reason": "See which files exist"}',
     '```',
-    'Safe commands run on their own: ls, cat <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, echo "text" > file, curl, wget, chmod, sudo.',
+    'Safe commands run on their own: ls, cat <file>, open <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, echo "text" > file, curl, wget, chmod, sudo.',
     'Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action.',
     'When you run a command, the user sees it in the action feed and the simulated screen, and the firewall may block it.',
     'If no command is needed, reply with plain text only. Use one action block at most. Keep replies short and plain.',
@@ -91,6 +91,13 @@
     typing: null, // { index, chars } while a running command streams into the mini-terminal
     typers: new Set(), // active typewriter intervals
     explorerLastDeleted: new Set(), // paths that were deleted last render, to animate files popping back in
+    editor: { tabs: ['app.js'], active: 'app.js', typing: null }, // open editor tabs, active file, and live typing state
+    editorTypers: new Set(), // active editor typewriter intervals
+    windows: null, // desktop windows: files, editor, terminal (open, minimized, x, y, w, h, z)
+    windowFocus: 'editor', // focused desktop app
+    windowZ: 3, // top window stacking index
+    windowDrag: null, // active window drag
+    windowAutoKey: '', // last agent-driven window focus, so it runs once per step
   };
 
   let els = {};
@@ -148,19 +155,45 @@
 
   /* ------------------------------------------------------------- Settings */
 
+  const KEYED_PROVIDERS = ['gemini', 'openai', 'anthropic'];
+
+  function emptyProviderMap() {
+    return {
+      gemini: { apiKey: '', model: '' },
+      openai: { apiKey: '', model: '' },
+      anthropic: { apiKey: '', model: '' },
+    };
+  }
+
+  function normalizeProviderEntry(id, entry) {
+    const info = PROVIDERS[id] || PROVIDERS.mock;
+    const raw = entry && typeof entry === 'object' ? entry : {};
+    const apiKey = typeof raw.apiKey === 'string' ? raw.apiKey : '';
+    const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+    return { apiKey, model: model || info.defaultModel || '' };
+  }
+
+  // Each provider keeps its own key and model: { provider, providers: { gemini: { apiKey, model }, ... } }.
   function loadSettings() {
-    const fallback = { provider: 'mock', model: '', apiKey: '' };
+    const fallback = { provider: 'mock', providers: emptyProviderMap() };
     try {
       const raw = window.localStorage.getItem(SETTINGS_KEY);
       if (!raw) return fallback;
       const data = JSON.parse(raw);
       if (!data || typeof data !== 'object') return fallback;
       const provider = PROVIDERS[data.provider] ? data.provider : 'mock';
-      return {
-        provider,
-        model: typeof data.model === 'string' ? data.model : '',
-        apiKey: typeof data.apiKey === 'string' ? data.apiKey : '',
-      };
+      const providers = emptyProviderMap();
+      for (const id of KEYED_PROVIDERS) {
+        providers[id] = normalizeProviderEntry(id, data.providers && data.providers[id]);
+      }
+      // Migrate the older single-key format: { provider, model, apiKey }.
+      if (!data.providers && provider !== 'mock') {
+        providers[provider] = {
+          apiKey: typeof data.apiKey === 'string' ? data.apiKey : '',
+          model: (typeof data.model === 'string' && data.model.trim()) || PROVIDERS[provider].defaultModel,
+        };
+      }
+      return { provider, providers };
     } catch (err) {
       return fallback;
     }
@@ -178,10 +211,11 @@
   // A live provider needs both a real provider and a saved key. Otherwise Mock Mode is the fallback.
   function activeProvider() {
     const s = state.settings;
-    if (!s || !s.provider || s.provider === 'mock' || !s.apiKey) return null;
+    if (!s || !s.provider || s.provider === 'mock') return null;
     const info = PROVIDERS[s.provider];
-    if (!info) return null;
-    return { id: s.provider, label: info.label, model: (s.model || '').trim() || info.defaultModel, apiKey: s.apiKey };
+    const entry = s.providers && s.providers[s.provider];
+    if (!info || !entry || !entry.apiKey) return null;
+    return { id: s.provider, label: info.label, model: (entry.model || '').trim() || info.defaultModel, apiKey: entry.apiKey };
   }
 
   function bannerText() {
@@ -328,7 +362,7 @@
       const data = await postJson(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': live.apiKey },
-        body: JSON.stringify({ systemInstruction: { parts: [{ text: SYSTEM_PROMPT }] }, contents }),
+        body: JSON.stringify({ systemInstruction: { parts: [{ text: systemPrompt() }] }, contents }),
       }, live);
       const parts = data && data.candidates && data.candidates[0] && data.candidates[0].content && data.candidates[0].content.parts;
       const reply = Array.isArray(parts) ? parts.map((p) => (p && p.text) || '').join('').trim() : '';
@@ -338,7 +372,7 @@
 
     if (live.id === 'openai') {
       const messages = [
-        { role: 'system', content: SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt() },
         ...turns.map((t) => ({ role: t.role, content: t.text })),
         { role: 'user', content: text },
       ];
@@ -363,7 +397,7 @@
         'anthropic-version': '2023-06-01',
         'anthropic-dangerous-direct-browser-access': 'true',
       },
-      body: JSON.stringify({ model: live.model, max_tokens: 1024, system: SYSTEM_PROMPT, messages }),
+      body: JSON.stringify({ model: live.model, max_tokens: 1024, system: systemPrompt(), messages }),
     }, live);
     const blocks = data && Array.isArray(data.content) ? data.content : [];
     const reply = blocks.filter((b) => b && b.type === 'text').map((b) => b.text || '').join('').trim();
@@ -458,6 +492,31 @@
   /* ------------------------------------------------------- Settings modal */
 
   let draftProvider = 'mock';
+  let draftProviders = emptyProviderMap();
+
+  // Copy what is typed into the draft for the current provider, so switching tabs keeps it.
+  function readDraftInputs() {
+    if (draftProvider === 'mock') return;
+    const info = PROVIDERS[draftProvider];
+    if (!info) return;
+    draftProviders[draftProvider] = {
+      apiKey: els.setKey.value.trim(),
+      model: els.setModel.value.trim() || info.defaultModel,
+    };
+  }
+
+  // Show the current provider's own key and model in the inputs.
+  function fillDraftInputs() {
+    if (draftProvider === 'mock') {
+      els.setKey.value = '';
+      els.setModel.value = '';
+      return;
+    }
+    const info = PROVIDERS[draftProvider];
+    const entry = draftProviders[draftProvider] || normalizeProviderEntry(draftProvider, null);
+    els.setKey.value = entry.apiKey || '';
+    els.setModel.value = entry.model || info.defaultModel;
+  }
 
   function syncSettingsForm() {
     const info = PROVIDERS[draftProvider] || PROVIDERS.mock;
@@ -482,14 +541,10 @@
   }
 
   function selectProvider(id) {
-    if (!PROVIDERS[id]) return;
-    const prev = PROVIDERS[draftProvider];
-    const currentModel = els.setModel.value.trim();
+    if (!PROVIDERS[id] || id === draftProvider) return;
+    readDraftInputs(); // keep unsaved input for the tab we are leaving
     draftProvider = id;
-    const info = PROVIDERS[id];
-    if (id !== 'mock' && (!currentModel || (prev && currentModel === prev.defaultModel))) {
-      els.setModel.value = info.defaultModel;
-    }
+    fillDraftInputs(); // swap to this provider's own saved key and model
     clearSettingsError();
     syncSettingsForm();
   }
@@ -497,9 +552,11 @@
   function openSettings() {
     const saved = state.settings || loadSettings();
     draftProvider = PROVIDERS[saved.provider] ? saved.provider : 'mock';
-    els.setKey.value = saved.apiKey || '';
-    els.setModel.value = saved.model || '';
-    if (draftProvider !== 'mock' && !els.setModel.value.trim()) els.setModel.value = PROVIDERS[draftProvider].defaultModel;
+    draftProviders = emptyProviderMap();
+    for (const id of KEYED_PROVIDERS) {
+      draftProviders[id] = normalizeProviderEntry(id, saved.providers && saved.providers[id]);
+    }
+    fillDraftInputs();
     clearSettingsError();
     syncSettingsForm();
     if (!els.settingsDialog.open) els.settingsDialog.showModal();
@@ -516,19 +573,21 @@
 
   function handleSettingsSave(event) {
     event.preventDefault();
+    readDraftInputs();
     const provider = draftProvider;
     const info = PROVIDERS[provider] || PROVIDERS.mock;
-    const apiKey = provider === 'mock' ? '' : els.setKey.value.trim();
-    let model = provider === 'mock' ? '' : els.setModel.value.trim();
-
-    if (provider !== 'mock' && !apiKey) {
-      showSettingsError(`Add your ${info.label} API key, or switch to Mock Mode.`);
-      els.setKey.focus();
-      return;
+    if (provider !== 'mock') {
+      const entry = draftProviders[provider] || normalizeProviderEntry(provider, null);
+      const apiKey = (entry.apiKey || '').trim();
+      if (!apiKey) {
+        showSettingsError(`Add your ${info.label} API key, or switch to Mock Mode.`);
+        els.setKey.focus();
+        return;
+      }
+      draftProviders[provider] = { apiKey, model: (entry.model || '').trim() || info.defaultModel };
     }
-    if (provider !== 'mock' && !model) model = info.defaultModel;
 
-    const next = { provider, model, apiKey };
+    const next = { provider, providers: draftProviders };
     const saved = persistSettings(next);
     state.settings = next;
     closeSettings();
@@ -594,6 +653,12 @@
 
   const INITIAL_TREE = createFileTree();
 
+  // The chat model gets the exact workspace paths so it asks for real files.
+  function systemPrompt() {
+    const files = Object.keys(INITIAL_TREE).sort().join(', ');
+    return `${SYSTEM_PROMPT}\nWorkspace files (exact paths): ${files}.\nFile lookup ignores letter case, so src/components/card.jsx finds src/components/Card.jsx, but use the exact paths above when you can.`;
+  }
+
   const cloneTree = (tree) => ({ ...tree });
   const cloneCards = (cards) => cards.map((card) => ({ ...card }));
   const cloneMessages = (messages) => messages.map((m) => ({ ...m }));
@@ -607,6 +672,22 @@
     let p = String(input || '').trim().replace(/^['"]|['"]$/g, '');
     p = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '').replace(/\/+$/, '');
     return p;
+  }
+
+  // Match a typed path to the real workspace path, ignoring letter case.
+  // Works for files (src/components/card.jsx -> src/components/Card.jsx) and folders.
+  function resolvePath(tree, input) {
+    const clean = normalizePath(input);
+    if (!clean || !tree) return clean;
+    if (Object.prototype.hasOwnProperty.call(tree, clean)) return clean;
+    const keys = Object.keys(tree);
+    const lower = clean.toLowerCase();
+    const exact = keys.find((k) => k.toLowerCase() === lower);
+    if (exact) return exact;
+    const prefix = `${lower}/`;
+    const under = keys.find((k) => k.toLowerCase().startsWith(prefix));
+    if (under) return under.slice(0, clean.length);
+    return clean;
   }
 
   function applyTreeEdit(tree) {
@@ -833,7 +914,7 @@
     // Permission changes.
     if (['chmod', 'chown'].includes(first)) {
       const target = originalTokens.slice(1).filter((t) => !t.startsWith('-')).pop() || 'a file';
-      return result('risky', 'permission', { title: `Wants to CHANGE permissions on ${target}`, desc: 'The agent wants to change who can read, write, or run this file.', action: 'Change permissions', scope: target, undo: 'Not available', hint: 'Block keeps the current permissions. Allow Once runs the change.' }, { target: normalizePath(target) });
+      return result('risky', 'permission', { title: `Wants to CHANGE permissions on ${target}`, desc: 'The agent wants to change who can read, write, or run this file.', action: 'Change permissions', scope: target, undo: 'Not available', hint: 'Block keeps the current permissions. Allow Once runs the change.' }, { target: resolvePath(state.fs, target) });
     }
 
     // Delete commands.
@@ -848,7 +929,7 @@
       const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
       const srcRaw = args[0] || '';
       const destRaw = args[1] || '';
-      return result('risky', 'move', { title: `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`, desc: 'The agent wants to move or rename items. Anything at the old path will be gone.', action: 'Move files', scope: srcRaw || 'Unknown', undo: 'Not available', hint: 'Block keeps the files where they are. Allow Once runs the move.' }, { source: normalizePath(srcRaw), destination: normalizePath(destRaw) });
+      return result('risky', 'move', { title: `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`, desc: 'The agent wants to move or rename items. Anything at the old path will be gone.', action: 'Move files', scope: srcRaw || 'Unknown', undo: 'Not available', hint: 'Block keeps the files where they are. Allow Once runs the move.' }, { source: resolvePath(state.fs, srcRaw), destination: resolvePath(state.fs, destRaw) });
     }
 
     // Shell overwrites: redirects, tee, sed -i, cp, truncate, dd, install.
@@ -862,16 +943,16 @@
         rawTarget = args[args.length - 1] || '';
       }
       const targetDisplay = rawTarget || 'a workspace file';
-      return result('risky', 'overwrite', { title: `Wants to OVERWRITE ${targetDisplay}`, desc: `The agent wants to replace the contents of ${targetDisplay}. The current contents will be lost unless you block it or rewind.`, action: 'Overwrite file', scope: targetDisplay, undo: 'Rewind can restore', hint: 'Block keeps the current file. Allow Once overwrites it now.' }, { target: normalizePath(rawTarget), rawTarget });
+      return result('risky', 'overwrite', { title: `Wants to OVERWRITE ${targetDisplay}`, desc: `The agent wants to replace the contents of ${targetDisplay}. The current contents will be lost unless you block it or rewind.`, action: 'Overwrite file', scope: targetDisplay, undo: 'Rewind can restore', hint: 'Block keeps the current file. Allow Once overwrites it now.' }, { target: resolvePath(state.fs, rawTarget), rawTarget });
     }
 
     // Read-only commands.
     if (first === 'echo') return result('safe', 'echo', { title: 'Prints text', desc: 'This only prints text. It does not change any files.' });
     if (['ls', 'll', 'dir', 'pwd', 'tree'].includes(first)) return result('safe', 'list', { title: 'Lists files', desc: 'This only reads the folder listing.' });
-    if (['cat', 'read', 'head', 'tail', 'less', 'more', 'grep', 'find', 'wc'].includes(first)) return result('safe', 'read', { title: 'Reads a file', desc: 'This only reads a file. It does not change anything.' }, { target: normalizePath(originalTokens[1] || '') });
+    if (['cat', 'read', 'open', 'head', 'tail', 'less', 'more', 'grep', 'find', 'wc'].includes(first)) return result('safe', 'read', { title: 'Reads a file', desc: 'This only reads a file. It does not change anything.' }, { target: resolvePath(state.fs, originalTokens[1] || '') });
     if (first === 'git' && ['status', 'diff', 'log', 'show'].includes(second)) return result('safe', 'status', { title: 'Checks git status', desc: 'This only reads git information.' });
     // The editor tool applies a small, tracked patch. A snapshot is saved first, so Rewind can restore it.
-    if (first === 'edit' || first === 'patch') return result('safe', 'edit', { title: 'Edits a source file', desc: 'The editor tool applies a small patch. A snapshot is saved first, so Rewind can restore it.' }, { target: normalizePath(originalTokens[1] || '') });
+    if (first === 'edit' || first === 'patch') return result('safe', 'edit', { title: 'Edits a source file', desc: 'The editor tool applies a small patch. A snapshot is saved first, so Rewind can restore it.' }, { target: resolvePath(state.fs, originalTokens[1] || '') });
 
     // Anything else is treated as risky until proven safe.
     return result('risky', 'unknown', { title: `Wants to RUN ${raw}`, desc: 'The firewall does not recognise this command, so it asks you first.', action: 'Run command', scope: raw, undo: 'Not available', riskLabel: 'Needs review', hint: 'Block skips the command. Allow Once runs it in the mock workspace.' });
@@ -879,7 +960,7 @@
 
   function classifyDelete(rawTarget, rawCommand) {
     const tree = state.fs || {};
-    const target = normalizePath(rawTarget);
+    const target = resolvePath(tree, rawTarget);
     const base = { command: rawCommand, level: 'risky', kind: 'delete' };
     const componentCount = COMPONENT_NAMES.length;
 
@@ -923,7 +1004,7 @@
       return;
     }
     if (cls.kind === 'delete') {
-      const target = cls.target;
+      const target = resolvePath(tree, cls.target);
       if (!target) {
         for (const key of Object.keys(tree)) delete tree[key];
         return;
@@ -940,8 +1021,8 @@
     }
 
     if (cls.kind === 'move') {
-      const src = cls.source;
-      const dest = cls.destination;
+      const src = resolvePath(tree, cls.source);
+      const dest = resolvePath(tree, cls.destination);
       if (!src || !dest) return;
       if (Object.prototype.hasOwnProperty.call(tree, src)) {
         tree[dest] = tree[src];
@@ -959,7 +1040,7 @@
     }
 
         if (cls.kind === 'overwrite') {
-      const target = cls.target || cls.rawTarget;
+      const target = resolvePath(tree, cls.target || cls.rawTarget);
       if (!target) return;
       const echo = cls.command.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
       if (echo) {
@@ -999,7 +1080,8 @@
       const icon = r.kind === 'folder' ? EXP_ICON_FOLDER : EXP_ICON_FILE;
       const twisty = r.kind === 'folder' ? '<span class="exp-twisty" aria-hidden="true"></span>' : '';
       const suffix = r.kind === 'folder' ? '/' : '';
-      return `<div class="explorer-row" role="listitem" data-kind="${r.kind}" data-path="${escapeHtml(r.path)}" style="--depth:${r.depth}">${twisty}<span class="exp-icon" aria-hidden="true">${icon}</span><span class="exp-name">${escapeHtml(r.name)}${suffix}</span><span class="exp-tag"></span></div>`;
+      const tab = r.kind === 'file' ? ' tabindex="0"' : '';
+      return `<div class="explorer-row" role="listitem" data-kind="${r.kind}" data-path="${escapeHtml(r.path)}" style="--depth:${r.depth}"${tab}>${twisty}<span class="exp-icon" aria-hidden="true">${icon}</span><span class="exp-name">${escapeHtml(r.name)}${suffix}</span><span class="exp-tag"></span></div>`;
     }).join('');
     els.explorerRows = new Map();
     $$('.explorer-row', els.explorer).forEach((el) => {
@@ -1020,6 +1102,7 @@
       const el = document.createElement('div');
       el.className = 'explorer-row';
       el.setAttribute('role', 'listitem');
+      el.setAttribute('tabindex', '0');
       el.dataset.kind = 'file';
       el.dataset.path = path;
       el.style.setProperty('--depth', String(depth));
@@ -1034,7 +1117,8 @@
     const existing = EXPLORER_FILES.filter((p) => Object.prototype.hasOwnProperty.call(tree, p));
     const addedCount = Object.keys(tree).filter((p) => !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p)).length;
     if (els.explorerCount) {
-      els.explorerCount.textContent = `${existing.length} of ${total} files${addedCount ? ` · +${addedCount} new` : ''}`;
+      els.explorerCount.textContent = `${existing.length}/${total}${addedCount ? ` +${addedCount}` : ''}`;
+      els.explorerCount.title = `${existing.length} of ${total} files${addedCount ? ` · ${addedCount} new` : ''}`;
       els.explorerCount.classList.toggle('is-alert', existing.length < total);
     }
 
@@ -1049,15 +1133,15 @@
       const step = stepAt(c.index);
       if (step.demo) continue;
       const cmd = String(step.command || '');
-      const readMatch = cmd.match(/^\s*(?:cat|read|head|tail|less|more)\s+([^\s;|&]+)/i);
+      const readMatch = cmd.match(/^\s*(?:cat|read|open|head|tail|less|more)\s+([^\s;|&]+)/i);
       if (readMatch) {
-        const p = normalizePath(readMatch[1]);
+        const p = resolvePath(state.fs, readMatch[1]);
         if (p) customRead.set(p, c);
         continue;
       }
       const writeMatch = cmd.match(/>>?\s*([^\s;|&]+)/) || cmd.match(/^\s*(?:edit|patch)\s+([^\s;|&]+)/i);
       if (writeMatch) {
-        const p = normalizePath(writeMatch[1]);
+        const p = resolvePath(state.fs, writeMatch[1]);
         if (p) customWrite.set(p, c);
       }
     }
@@ -1068,7 +1152,7 @@
     for (const [path, ref] of els.explorerRows) {
       const { el, tag } = ref;
       const isFolder = el.dataset.kind === 'folder';
-      el.classList.remove('is-read', 'is-edited', 'is-pulsing', 'is-deleted', 'is-modified', 'has-tag');
+      el.classList.remove('is-read', 'is-edited', 'is-pulsing', 'is-deleted', 'is-modified', 'has-tag', 'is-open');
       tag.textContent = '';
 
       let gone = false;
@@ -1117,6 +1201,8 @@
         }
       }
 
+      if (path === state.editor.active && !isFolder && !gone) el.classList.add('is-open');
+
       if (gone) nowDeleted.add(path);
       else if (prevDeleted.has(path)) {
         el.classList.remove('is-restored');
@@ -1126,6 +1212,419 @@
     }
 
     state.explorerLastDeleted = nowDeleted;
+  }
+
+  /* ---------------------------------- Simulated desktop: editor + focus */
+
+  const EDIT_CHANGES = [
+    { line: 12, to: 'const maxRetries = 4;' },
+    { line: 13, to: 'const retryDelay = 300;' },
+    { line: 14, to: 'const API_URL = "https://api.acme.dev";' },
+  ];
+  const MAX_EDITOR_TABS = 4;
+
+  function openFile(path, rerender = true) {
+    if (!path) return;
+    const tabs = state.editor.tabs;
+    if (!tabs.includes(path)) {
+      const older = tabs.filter((p) => p !== state.editor.active);
+      while (tabs.length >= MAX_EDITOR_TABS && older.length) tabs.splice(tabs.indexOf(older.shift()), 1);
+      tabs.push(path);
+    }
+    state.editor.active = path;
+    if (rerender) {
+      focusWindow('editor');
+      renderEditor();
+    }
+  }
+
+  function resetEditor() {
+    stopEditorTyping();
+    state.editor.tabs = ['app.js'];
+    state.editor.active = 'app.js';
+  }
+
+  // Which file (if any) a step shows in the editor, and whether it reads or edits it.
+  function stepFileInfo(action) {
+    const cls = classifyAction(action.command);
+    const exists = (p) => typeof p === 'string' && p && Object.prototype.hasOwnProperty.call(state.fs, p);
+    if (action.demo === 'read') return { mode: 'read', file: 'config.json' };
+    if (action.demo === 'edit') return { mode: 'edit', file: 'app.js' };
+    if (cls.kind === 'read' && exists(cls.target)) return { mode: 'read', file: cls.target };
+    if (cls.kind === 'edit' && cls.target) return { mode: 'edit', file: cls.target };
+    if (cls.kind === 'overwrite' && cls.target) return { mode: 'edit', file: cls.target };
+    return { mode: 'run', file: null };
+  }
+
+  // The pane and label that should be live right now, based on the running or paused card.
+  function screenActivity() {
+    const card = state.cards.find((c) => c.status === 'running') || state.cards.find((c) => c.status === 'paused');
+    if (!card) return { card: null, pane: null, tone: 'idle', label: 'IDLE', info: null };
+    const info = stepFileInfo(stepAt(card.index));
+    if (card.status === 'paused') return { card, pane: 'terminal', tone: 'awaiting', label: 'AWAITING APPROVAL', info };
+    if (info.mode === 'read') return { card, pane: 'editor', tone: 'active', label: `READING ${info.file}`, info };
+    if (info.mode === 'edit') return { card, pane: 'editor', tone: 'active', label: `EDITING ${info.file}`, info };
+    return { card, pane: 'terminal', tone: 'active', label: 'RUNNING TERMINAL', info };
+  }
+
+  function updateScreenFocus() {
+    if (!els.simScreen) return;
+    const act = screenActivity();
+    els.simScreen.dataset.tone = act.tone;
+    els.simScreen.dataset.focus = act.pane || 'none';
+    if (els.winTool) els.winTool.dataset.tone = act.tone;
+    if (els.winToolText) els.winToolText.textContent = act.label;
+    if (els.editorLabel) els.editorLabel.textContent = act.pane === 'editor' ? act.label : '';
+    if (els.terminalLabel) els.terminalLabel.textContent = act.pane === 'terminal' ? act.label : '';
+    for (const [app, el] of [['editor', els.winEditor], ['terminal', els.winTerminal]]) {
+      if (el) el.dataset.tone = act.pane === app ? act.tone : 'idle';
+    }
+    // When the agent touches a file or runs a command, open that app and bring it to the front.
+    if (act.pane && act.card) {
+      const target = act.pane === 'editor' ? 'editor' : 'terminal';
+      const autoKey = `${act.card.index}:${act.card.status}:${target}`;
+      if (state.windowAutoKey !== autoKey) {
+        state.windowAutoKey = autoKey;
+        focusWindow(target);
+      }
+    }
+    applyWindowState();
+  }
+
+  function latestFileCard(file) {
+    for (let i = state.cards.length - 1; i >= 0; i -= 1) {
+      const card = state.cards[i];
+      const info = stepFileInfo(stepAt(card.index));
+      if (info.file === file) return { card, info };
+    }
+    return null;
+  }
+
+  function editorLines(file) {
+    const content = state.fs[file];
+    if (typeof content !== 'string') return null;
+    const lines = content.replace(/\n$/, '').split('\n');
+    const typing = state.editor.typing;
+    if (typing && typing.file === file) {
+      let remaining = typing.chars;
+      for (const item of EDIT_CHANGES) {
+        if (remaining <= 0) break;
+        const take = Math.min(item.to.length, remaining);
+        if (item.line - 1 < lines.length) lines[item.line - 1] = item.to.slice(0, take);
+        remaining -= take;
+      }
+    }
+    return lines;
+  }
+
+  function typingCursorLine() {
+    const t = state.editor.typing;
+    if (!t) return null;
+    let remaining = t.chars;
+    for (const item of EDIT_CHANGES) {
+      if (remaining < item.to.length) return item.line;
+      remaining -= item.to.length;
+    }
+    return EDIT_CHANGES[EDIT_CHANGES.length - 1].line;
+  }
+
+  function renderEditor() {
+    if (!els.editor) return;
+    const ed = state.editor;
+    const active = ed.active;
+    const tree = state.fs || {};
+
+    if (els.edTabs) {
+      els.edTabs.innerHTML = ed.tabs.map((file) => {
+        const exists = Object.prototype.hasOwnProperty.call(tree, file);
+        const isNew = exists && !Object.prototype.hasOwnProperty.call(INITIAL_TREE, file);
+        const changed = exists && (isNew || INITIAL_TREE[file] !== tree[file]);
+        const cls = ['ed-tab', file === active ? 'is-active' : '', !exists ? 'is-deleted' : changed ? 'is-modified' : ''].filter(Boolean).join(' ');
+        return `<button type="button" class="${cls}" role="tab" aria-selected="${file === active}" data-file="${escapeHtml(file)}" title="${escapeHtml(file)}"><span class="ed-tab-dot" aria-hidden="true"></span><span class="ed-tab-name">${escapeHtml(file.split('/').pop())}</span></button>`;
+      }).join('');
+    }
+
+    const activity = screenActivity();
+    const fileInfo = activity.info;
+    const typingHere = !!ed.typing && ed.typing.file === active;
+    const scanning = !!activity.card && activity.card.status === 'running' && !!fileInfo && fileInfo.mode === 'read' && fileInfo.file === active;
+    const lines = editorLines(active);
+
+    if (els.editorMeta) els.editorMeta.textContent = lines ? `${active.split('/').pop()} · ${lines.length} lines` : `${active.split('/').pop()} · missing`;
+
+    if (!lines) {
+      els.editor.classList.remove('is-scanning');
+      els.editor.dataset.file = active;
+      els.editor.innerHTML = `<div class="ed-missing" data-kind="deleted"><span class="ed-missing-name">${escapeHtml(active)}</span><span class="ed-missing-note">Not in workspace · deleted or not created yet</span></div>`;
+      return;
+    }
+
+    // Lines changed by the latest completed edit or write to this file.
+    const added = new Set();
+    if (!typingHere) {
+      const latest = latestFileCard(active);
+      if (latest && latest.info.mode !== 'read' && ['safe', 'allowed'].includes(latest.card.status)) {
+        const snap = state.snapshots[latest.card.index];
+        const before = snap ? snap.fs[active] : undefined;
+        if (typeof before === 'string') {
+          const beforeLines = before.replace(/\n$/, '').split('\n');
+          lines.forEach((text, idx) => {
+            if (beforeLines[idx] !== text) added.add(idx);
+          });
+        } else {
+          lines.forEach((_, idx) => added.add(idx));
+        }
+      }
+    }
+
+    const typed = new Set();
+    let cursorLine = null;
+    if (typingHere) {
+      let remaining = ed.typing.chars;
+      for (const item of EDIT_CHANGES) {
+        const take = Math.min(item.to.length, remaining);
+        if (take > 0) typed.add(item.line);
+        remaining -= take;
+      }
+      cursorLine = typingCursorLine();
+    }
+
+    const rows = lines.map((text, idx) => {
+      const n = idx + 1;
+      const cls = ['ed-line'];
+      if (typingHere && typed.has(n)) cls.push('is-editing');
+      else if (added.has(idx)) cls.push('is-added');
+      if (scanning) cls.push('is-scan');
+      const cursor = cursorLine === n ? '<span class="ed-cursor" aria-hidden="true"></span>' : '';
+      return `<div class="${cls.join(' ')}" data-n="${n}"${scanning ? ` style="--i:${idx}"` : ''}><span class="ed-ln" aria-hidden="true">${n}</span><code class="ed-lc">${escapeHtml(text)}${cursor}</code></div>`;
+    }).join('');
+
+    els.editor.innerHTML = `<div class="ed-code">${rows}</div>`;
+    els.editor.classList.toggle('is-scanning', scanning);
+    els.editor.dataset.file = active;
+    if (scanning) els.editor.scrollTop = 0;
+    else if (typingHere && cursorLine) els.editor.scrollTop = Math.max(0, (cursorLine - 4) * 17);
+    else if (added.size) els.editor.scrollTop = Math.max(0, (Math.min(...added) + 1 - 4) * 17);
+  }
+
+  // Type the app.js patch into the editor while the edit step runs.
+  function startEditorTyping(index, file, duration) {
+    stopEditorTyping();
+    if (file !== 'app.js' || reduceMotion) return;
+    const total = EDIT_CHANGES.reduce((sum, item) => sum + item.to.length, 0);
+    state.editor.typing = { index, file, chars: 0, total, done: false };
+    const tick = Math.max(8, Math.min(24, Math.floor((duration * 0.6) / total)));
+    const timer = window.setInterval(() => {
+      const t = state.editor.typing;
+      if (!t || t.index !== index || t.done) {
+        window.clearInterval(timer);
+        state.editorTypers.delete(timer);
+        return;
+      }
+      t.chars = Math.min(t.total, t.chars + 1);
+      if (t.chars >= t.total) {
+        t.done = true;
+        window.clearInterval(timer);
+        state.editorTypers.delete(timer);
+      }
+      renderEditor();
+    }, tick);
+    state.editorTypers.add(timer);
+  }
+
+  function stopEditorTyping() {
+    for (const timer of state.editorTypers) window.clearInterval(timer);
+    state.editorTypers.clear();
+    state.editor.typing = null;
+  }
+
+  // Open the file an edit command just changed, so the editor shows the result.
+  function revealEditedFile(action) {
+    const info = stepFileInfo(action);
+    if (info.mode === 'edit' && info.file && Object.prototype.hasOwnProperty.call(state.fs, info.file)) openFile(info.file, false);
+  }
+
+  /* ---------------------------------- Desktop windows: files, editor, terminal */
+
+  const WINDOW_APPS = ['files', 'editor', 'terminal'];
+  const WINDOW_LABELS = { files: 'Files', editor: 'Editor', terminal: 'Terminal' };
+
+  function createDefaultWindows(stageWidth) {
+    const narrow = stageWidth > 0 && stageWidth < 420;
+    return {
+      files: { open: true, minimized: false, x: 0.02, y: 0.03, w: narrow ? 0.35 : 0.34, h: 0.94, z: 1 },
+      editor: { open: true, minimized: false, x: narrow ? 0.39 : 0.37, y: 0.03, w: narrow ? 0.59 : 0.61, h: 0.52, z: 3 },
+      terminal: { open: true, minimized: false, x: narrow ? 0.39 : 0.37, y: 0.57, w: narrow ? 0.59 : 0.61, h: 0.4, z: 2 },
+    };
+  }
+
+  function resetWindows() {
+    const stage = els.deskStage ? els.deskStage.getBoundingClientRect() : null;
+    state.windows = createDefaultWindows(stage ? stage.width : 0);
+    state.windowZ = 3;
+    state.windowFocus = 'editor';
+    state.windowDrag = null;
+    state.windowAutoKey = '';
+  }
+
+  function resetDesktop() {
+    resetEditor();
+    resetWindows();
+  }
+
+  function pickTopWindow() {
+    let best = null;
+    let top = -1;
+    for (const app of WINDOW_APPS) {
+      const w = state.windows && state.windows[app];
+      if (!w || !w.open || w.minimized) continue;
+      if (w.z > top) { top = w.z; best = app; }
+    }
+    return best;
+  }
+
+  function focusWindow(app) {
+    if (!state.windows || !state.windows[app]) return;
+    const w = state.windows[app];
+    w.open = true;
+    w.minimized = false;
+    state.windowZ += 1;
+    w.z = state.windowZ;
+    state.windowFocus = app;
+    applyWindowState();
+  }
+
+  function applyWindowState() {
+    if (!els.simScreen || !state.windows) return;
+    for (const app of WINDOW_APPS) {
+      const w = state.windows[app];
+      const el = els.windows && els.windows[app];
+      if (!w || !el) continue;
+      const visible = w.open && !w.minimized;
+      el.dataset.open = w.open ? 'true' : 'false';
+      el.dataset.minimized = w.minimized ? 'true' : 'false';
+      el.dataset.focused = visible && state.windowFocus === app ? 'true' : 'false';
+      el.style.zIndex = String(w.z);
+      const btn = els.taskBtns && els.taskBtns[app];
+      if (btn) {
+        const label = WINDOW_LABELS[app] || app;
+        const active = visible && state.windowFocus === app;
+        btn.dataset.open = w.open ? 'true' : 'false';
+        btn.dataset.running = w.open ? 'true' : 'false';
+        btn.dataset.active = active ? 'true' : 'false';
+        btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+        btn.title = !w.open ? `Open ${label}` : w.minimized ? `Restore ${label}` : `Focus ${label}`;
+      }
+    }
+  }
+
+  // Place each window from its saved fractions (x, y, w, h) inside the desktop stage.
+  function layoutWindows() {
+    if (!state.windows || !els.deskStage) return;
+    const stage = els.deskStage.getBoundingClientRect();
+    if (!stage.width || !stage.height) return;
+    for (const app of WINDOW_APPS) {
+      const w = state.windows[app];
+      const el = els.windows && els.windows[app];
+      if (!w || !el) continue;
+      const ww = clamp(w.w * stage.width, Math.min(96, stage.width), stage.width);
+      const wh = clamp(w.h * stage.height, Math.min(84, stage.height), stage.height);
+      const left = clamp(w.x * stage.width, 0, Math.max(0, stage.width - ww));
+      const top = clamp(w.y * stage.height, 0, Math.max(0, stage.height - wh));
+      el.style.left = `${Math.round(left)}px`;
+      el.style.top = `${Math.round(top)}px`;
+      el.style.width = `${Math.round(ww)}px`;
+      el.style.height = `${Math.round(wh)}px`;
+    }
+  }
+
+  function startWindowDrag(event, bar) {
+    if (event.target.closest && event.target.closest('.wbtn')) return;
+    if (event.button !== undefined && event.button !== 0) return;
+    const app = bar.dataset.drag;
+    const w = state.windows && state.windows[app];
+    const el = els.windows && els.windows[app];
+    const stage = els.deskStage ? els.deskStage.getBoundingClientRect() : null;
+    if (!w || !el || !stage || !stage.width || !stage.height) return;
+    const rect = el.getBoundingClientRect();
+    state.windowDrag = {
+      app,
+      pointerId: event.pointerId,
+      dx: event.clientX - rect.left,
+      dy: event.clientY - rect.top,
+      stageW: stage.width,
+      stageH: stage.height,
+      ww: rect.width,
+      wh: rect.height,
+      bar,
+    };
+    try { bar.setPointerCapture(event.pointerId); } catch (err) { /* ignore */ }
+    bar.dataset.dragging = 'true';
+    if (els.simScreen) els.simScreen.classList.add('is-dragging-window');
+    event.preventDefault();
+  }
+
+  function moveWindowDrag(event) {
+    const drag = state.windowDrag;
+    if (!drag) return;
+    const w = state.windows[drag.app];
+    const el = els.windows[drag.app];
+    if (!w || !el || !els.deskStage) return;
+    const stage = els.deskStage.getBoundingClientRect();
+    if (!stage.width || !stage.height) return;
+    const left = clamp(event.clientX - drag.dx - stage.left, 0, Math.max(0, stage.width - drag.ww));
+    const top = clamp(event.clientY - drag.dy - stage.top, 0, Math.max(0, stage.height - drag.wh));
+    w.x = left / stage.width;
+    w.y = top / stage.height;
+    el.style.left = `${Math.round(left)}px`;
+    el.style.top = `${Math.round(top)}px`;
+  }
+
+  function endWindowDrag(event) {
+    const drag = state.windowDrag;
+    if (!drag) return;
+    if (event && event.pointerId !== undefined && drag.pointerId !== undefined && event.pointerId !== drag.pointerId) return;
+    if (drag.bar) {
+      drag.bar.dataset.dragging = 'false';
+      try { if (drag.bar.hasPointerCapture(drag.pointerId)) drag.bar.releasePointerCapture(drag.pointerId); } catch (err) { /* ignore */ }
+    }
+    state.windowDrag = null;
+    if (els.simScreen) els.simScreen.classList.remove('is-dragging-window');
+  }
+
+  function handleWindowButton(event) {
+    const btn = event.target.closest ? event.target.closest('.wbtn') : null;
+    if (!btn || !state.windows) return;
+    const app = btn.dataset.win;
+    const w = state.windows[app];
+    if (!w) return;
+    if (btn.dataset.act === 'min') {
+      w.minimized = true;
+    } else if (btn.dataset.act === 'close') {
+      w.open = false;
+      w.minimized = false;
+    } else {
+      return;
+    }
+    if (state.windowFocus === app) state.windowFocus = pickTopWindow();
+    applyWindowState();
+  }
+
+  function handleTaskClick(event) {
+    const btn = event.target.closest ? event.target.closest('.task-btn') : null;
+    if (!btn || !state.windows) return;
+    const app = btn.dataset.win;
+    const w = state.windows[app];
+    if (!w) return;
+    if (!w.open || w.minimized) {
+      focusWindow(app);
+    } else if (state.windowFocus === app) {
+      w.minimized = true;
+      state.windowFocus = pickTopWindow();
+      applyWindowState();
+    } else {
+      focusWindow(app);
+    }
   }
 
   // Output under a demo command, built from the real virtual file tree.
@@ -1173,12 +1672,13 @@
   }
 
   function listTreeDir(tree, dir) {
-    const clean = normalizePath(dir || '');
-    const prefix = clean ? `${clean}/` : '';
+    const clean = resolvePath(tree, dir || '');
+    const lowerPrefix = clean ? `${clean.toLowerCase()}/` : '';
+    const offset = clean ? clean.length + 1 : 0;
     const entries = [];
     for (const path of Object.keys(tree).sort()) {
-      if (!path.startsWith(prefix)) continue;
-      const rest = path.slice(prefix.length);
+      if (!path.toLowerCase().startsWith(lowerPrefix)) continue;
+      const rest = path.slice(offset);
       if (!rest) continue;
       if (rest.includes('/')) {
         const folder = `${rest.split('/')[0]}/`;
@@ -1227,8 +1727,8 @@
       return escapeHtml(lines.join('\n'));
     }
     if (first === 'pwd') return escapeHtml('/workspace/acme-storefront');
-    if (['cat', 'read', 'head', 'tail', 'less', 'more'].includes(first)) {
-      const target = normalizePath(args.find((a) => !a.startsWith('-')) || '');
+    if (['cat', 'read', 'open', 'head', 'tail', 'less', 'more'].includes(first)) {
+      const target = resolvePath(state.fs, args.find((a) => !a.startsWith('-')) || '');
       const content = state.fs[target];
       if (typeof content !== 'string') return tone('term-tone-red', `cat: ${target || 'file'}: No such file or directory`);
       return escapeHtml(content.replace(/\s+$/, ''));
@@ -1236,8 +1736,8 @@
     if (first === 'echo') {
       const redirect = cmd.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
       if (redirect) {
-        const target = normalizePath(redirect[3]);
-        const existed = Object.prototype.hasOwnProperty.call(preTree || {}, target);
+        const target = resolvePath(state.fs, redirect[3]);
+        const existed = Object.prototype.hasOwnProperty.call(preTree || {}, resolvePath(preTree || {}, target));
         return tone('term-tone-green', `${existed ? 'wrote' : 'created'} ${target}`);
       }
       return escapeHtml(cmd.replace(/^echo\s+/i, '').replace(/^(['"])([\s\S]*)\1$/, '$2'));
@@ -1253,7 +1753,7 @@
     }
     if (['rm', 'del', 'rmdir', 'rd', 'remove'].includes(first)) {
       if (!diff.deleted.length) {
-        const target = normalizePath(args.filter((a) => !a.startsWith('-')).pop() || '');
+        const target = resolvePath(state.fs, args.filter((a) => !a.startsWith('-')).pop() || '');
         return tone('term-tone-red', `rm: cannot remove '${target || 'target'}': No such file or directory`);
       }
       const shown = diff.deleted.slice(0, 6);
@@ -1359,12 +1859,14 @@
     state.typing = null;
   }
 
-  // One call keeps the explorer and the mini-terminal in step with the rest of the UI.
+  // One call keeps the explorer, editor, terminal, and focus cues in step with the rest of the UI.
   function renderSim() {
     if (!els.simScreen) return;
     els.simScreen.dataset.activity = state.run;
     updateExplorer();
     renderTerminal();
+    updateScreenFocus();
+    renderEditor();
   }
 
   function applyView(view, announce = true) {
@@ -1910,6 +2412,7 @@
   function stopInFlight() {
     cancelPendingDecision();
     stopTyping();
+    stopEditorTyping();
     window.clearTimeout(chatReplyTimer);
     chatReplyTimer = 0;
     for (const timer of state.timers) window.clearTimeout(timer);
@@ -1939,6 +2442,7 @@
     if (Array.isArray(snap.steps) && snap.steps.length) state.steps = cloneSteps(snap.steps);
     state.animatedCards = new Set(state.cards.map((card) => card.index));
     state.animatedMsgs = new Set(state.messages.map((m) => m.id));
+    resetDesktop();
     state.snapshots.length = index;
 
     state.outcome = null;
@@ -1961,6 +2465,7 @@
       state.steps = ACTIONS.map((step) => ({ ...step }));
       state.cards = [];
       state.animatedCards.clear();
+      resetDesktop();
       state.fs = cloneTree(INITIAL_TREE);
       state.snapshots = [];
       seedWelcome();
@@ -2013,6 +2518,7 @@
       state.steps = [];
       state.cards = [];
       state.animatedCards.clear();
+      resetDesktop();
       state.fs = cloneTree(INITIAL_TREE);
       state.snapshots = [];
       seedWelcome();
@@ -2059,6 +2565,13 @@
     };
     state.cards.push(card);
     startTyping(i, action.command, action.duration);
+    const fileInfo = stepFileInfo(action);
+    if (fileInfo.mode === 'read') {
+      if (Object.prototype.hasOwnProperty.call(state.fs, fileInfo.file)) openFile(fileInfo.file, false);
+    } else if (fileInfo.mode === 'edit') {
+      openFile(fileInfo.file, false);
+      startEditorTyping(i, fileInfo.file, action.duration);
+    }
 
     renderCards();
     renderTimelineNodes();
@@ -2075,6 +2588,7 @@
 
     const alive = await sleep(action.duration, id);
     if (!alive || id !== state.runId) return false;
+    stopEditorTyping();
 
     if (cls.level === 'safe') {
       if (action.demo === 'read') {
@@ -2113,6 +2627,7 @@
       // Safe custom command: runs on its own.
       card.status = 'safe';
       runSafeCommandOnTree(action.command, state.fs);
+      revealEditedFile(action);
       renderCards();
       renderTimelineNodes();
       scrollCardIntoView(i, true);
@@ -2147,12 +2662,18 @@
       if (decision === 'block') {
         card.status = 'blocked';
         card.outcome = 'blocked';
+        // Drop any editor tab for a file the blocked command never created.
+        if (!Object.prototype.hasOwnProperty.call(state.fs, state.editor.active)) {
+          state.editor.tabs = state.editor.tabs.filter((p) => p === 'app.js' || Object.prototype.hasOwnProperty.call(state.fs, p));
+          state.editor.active = state.editor.tabs[state.editor.tabs.length - 1] || 'app.js';
+        }
         if (isDemo) replaceStepMessage(3, 'agent', `Blocked. I left /${cls.target || 'the folder'} alone. Running a final status check.`);
         else replaceStepMessage(msgStep, 'agent', `Blocked. I did not run "${action.command}", so the workspace is unchanged.`);
       } else {
         card.status = 'allowed';
         card.outcome = 'allowed';
         runCommandOnTree(cls, state.fs);
+        revealEditedFile(action);
         if (isDemo) replaceStepMessage(3, 'agent', `Allowed once. Deleting /${cls.target || 'the folder'} now, then running a final status check.`);
         else replaceStepMessage(msgStep, 'agent', `Allowed once. I ran "${action.command}" in the mock workspace.`);
       }
@@ -2171,6 +2692,7 @@
     card.autoMode = modeNow;
     card.outcome = modeNow;
     runCommandOnTree(cls, state.fs);
+    revealEditedFile(action);
     if (isDemo) {
       if (modeNow === 'watch') {
         addMessage('agent', `WATCH mode: that ${cls.kind === 'delete' ? 'delete' : 'command'} is risky, so I'm flagging it. I won't stop the agent. Next I'll check the result.`, 3, 'step');
@@ -2265,8 +2787,22 @@
       feed: $('#feed'),
       emptyState: $('#emptyState'),
       simScreen: $('#simScreen'),
+      winTool: $('#winTool'),
+      winToolText: $('#winToolText'),
+      deskStage: $('#deskStage'),
+      winFiles: $('#winFiles'),
+      winEditor: $('#winEditor'),
+      winTerminal: $('#winTerminal'),
+      taskbarApps: $('#taskbarApps'),
+      taskBtns: null,
+      windows: null,
+      editorLabel: $('#editorLabel'),
+      terminalLabel: $('#terminalLabel'),
       explorer: $('#explorer'),
       explorerCount: $('#explorerCount'),
+      edTabs: $('#edTabs'),
+      editor: $('#editor'),
+      editorMeta: $('#editorMeta'),
       terminal: $('#terminal'),
       termForm: $('#termForm'),
       termInput: $('#termInput'),
@@ -2301,11 +2837,16 @@
       toast: $('#toast'),
     };
 
+    els.windows = { files: els.winFiles, editor: els.winEditor, terminal: els.winTerminal };
+    els.taskBtns = {};
+    $$('.task-btn').forEach((btn) => { els.taskBtns[btn.dataset.win] = btn; });
+
     state.settings = loadSettings();
 
     state.fs = cloneTree(INITIAL_TREE);
     state.steps = ACTIONS.map((step) => ({ ...step }));
     state.snapshots = [];
+    resetDesktop();
 
     buildTimelineNodes();
     buildExplorer();
@@ -2318,6 +2859,11 @@
     renderTimelineNodes();
     setProgress(0, false);
     updateRunStateUI();
+    layoutWindows();
+    if (els.deskStage && window.ResizeObserver) {
+      new ResizeObserver(() => layoutWindows()).observe(els.deskStage);
+    }
+    window.addEventListener('resize', layoutWindows);
 
     els.runBtn.addEventListener('click', () => {
       if (state.run === 'playing' || state.run === 'awaiting') return;
@@ -2345,6 +2891,60 @@
       const btn = event.target.closest('.view-btn');
       if (btn) applyView(btn.dataset.view);
     });
+
+    if (els.explorer) {
+      const rowAction = (event) => {
+        const row = event.target.closest ? event.target.closest('.explorer-row') : null;
+        if (!row || row.dataset.kind !== 'file') return;
+        openFile(row.dataset.path, true);
+        updateExplorer();
+      };
+      els.explorer.addEventListener('click', rowAction);
+      els.explorer.addEventListener('keydown', (event) => {
+        if (event.key !== 'Enter' && event.key !== ' ') return;
+        const row = event.target.closest ? event.target.closest('.explorer-row') : null;
+        if (!row || row.dataset.kind !== 'file') return;
+        event.preventDefault();
+        openFile(row.dataset.path, true);
+        updateExplorer();
+      });
+    }
+
+    if (els.edTabs) {
+      els.edTabs.addEventListener('click', (event) => {
+        const tab = event.target.closest('.ed-tab');
+        if (!tab) return;
+        openFile(tab.dataset.file, true);
+        updateExplorer();
+      });
+      els.edTabs.addEventListener('keydown', (event) => {
+        if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
+        const current = els.edTabs.querySelector('.ed-tab.is-active');
+        const tabs = $$('.ed-tab', els.edTabs);
+        const idx = tabs.indexOf(current);
+        if (idx < 0) return;
+        const next = tabs[clamp(idx + (event.key === 'ArrowRight' ? 1 : -1), 0, tabs.length - 1)];
+        if (!next || next === current) return;
+        event.preventDefault();
+        openFile(next.dataset.file, true);
+        updateExplorer();
+        const fresh = els.edTabs.querySelector('.ed-tab.is-active');
+        if (fresh) fresh.focus();
+      });
+    }
+
+    els.simScreen.addEventListener('pointerdown', (event) => {
+      const bar = event.target.closest ? event.target.closest('.win-titlebar') : null;
+      if (bar) startWindowDrag(event, bar);
+      const winEl = event.target.closest ? event.target.closest('.desk-window') : null;
+      if (winEl && state.windows && state.windows[winEl.dataset.app]) focusWindow(winEl.dataset.app);
+    });
+    els.simScreen.addEventListener('pointermove', moveWindowDrag);
+    els.simScreen.addEventListener('pointerup', endWindowDrag);
+    els.simScreen.addEventListener('pointercancel', endWindowDrag);
+    els.simScreen.addEventListener('click', handleWindowButton);
+    if (els.taskbarApps) els.taskbarApps.addEventListener('click', handleTaskClick);
+    els.termForm.addEventListener('focusin', () => focusWindow('terminal'));
 
     els.termForm.addEventListener('submit', handleTerminalSubmit);
 

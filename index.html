@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#07090b">
-  <meta name="description" content="Playback is a small agent firewall demo. Watch an AI agent work, and step in before it deletes files.">
+  <meta name="theme-color" content="#050506">
+  <meta name="description" content="Playback is an agent firewall demo. Watch an AI agent work. Pause, block, or rewind risky steps.">
   <title>Playback — Agent Firewall</title>
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
@@ -13,18 +13,14 @@
 <body>
   <a class="skip-link" href="#canvas">Skip to agent activity</a>
 
-  <div class="ambient" aria-hidden="true"></div>
-
   <div class="app" id="app" data-mode="guard" data-run="idle">
     <!-- LEFT RAIL -->
-    <aside class="rail glass" aria-label="Chat and safety controls">
+    <aside class="rail" aria-label="Chat and safety controls">
       <header class="brand">
         <span class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" fill="currentColor" fill-opacity=".05"/>
-            <path d="M4.4 9.8 16 16.3l11.6-6.5L16 3.3 4.4 9.8Z" fill="currentColor" fill-opacity=".2"/>
-            <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-            <path d="M4.3 9.8 16 16.4l11.7-6.6M16 16.4V30" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
+          <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <rect x="2.5" y="2.5" width="19" height="19" stroke="currentColor" stroke-width="1.6"/>
+            <rect x="8" y="8" width="8" height="8" fill="currentColor"/>
           </svg>
         </span>
         <span class="brand-text">
@@ -48,7 +44,7 @@
         <div class="chat-log" id="chatLog" role="log" aria-live="polite" aria-label="Chat messages"></div>
         <form class="chat-form" id="chatForm" autocomplete="off">
           <label class="sr-only" for="chatInput">Message the mock agent</label>
-          <input id="chatInput" name="message" type="text" maxlength="280" placeholder="Message the mock agent…" enterkeyhint="send">
+          <input id="chatInput" name="message" type="text" maxlength="280" placeholder="Message agent…" enterkeyhint="send">
           <button type="submit" aria-label="Send message" title="Send message">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 19V5M6 11l6-6 6 6"/>
@@ -68,7 +64,7 @@
           <button type="button" class="mode-btn" role="radio" aria-checked="true" data-mode="guard" tabindex="0">Guard</button>
           <button type="button" class="mode-btn" role="radio" aria-checked="false" data-mode="yolo" tabindex="-1">Yolo</button>
         </div>
-        <p class="mode-help" id="modeHelp">Pauses risky actions and asks you before anything is deleted.</p>
+        <p class="mode-help" id="modeHelp">Pauses risky actions. Asks first.</p>
         <button class="run-btn" id="runBtn" type="button">
           <span class="run-btn-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.4v13.2L19 12 8.5 5.4Z" fill="currentColor"/></svg>
@@ -81,22 +77,14 @@
 
     <!-- WORKSPACE: CENTER STAGE + BOTTOM TIMELINE -->
     <main class="workspace">
-      <section class="stage glass" aria-label="Simulated agent desktop">
+      <section class="stage" aria-label="Simulated agent desktop">
         <header class="stage-bar">
           <div class="workspace-id">
-            <span class="cube-tile" aria-hidden="true">
-              <svg viewBox="0 0 32 32" fill="none" aria-hidden="true">
-                <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" fill="currentColor" fill-opacity=".06"/>
-                <path d="M4.4 9.8 16 16.3l11.6-6.5L16 3.3 4.4 9.8Z" fill="currentColor" fill-opacity=".18"/>
-                <path d="M16 3 28 9.7v13.6L16 30 4 23.3V9.7L16 3Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-                <path d="M4.3 9.8 16 16.4l11.7-6.6M16 16.4V30" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
-              </svg>
-            </span>
             <span class="ws-text">
               <span class="ws-label">Workspace</span>
               <span class="ws-name">acme-storefront</span>
             </span>
-            <span class="chip">mock repo</span>
+            <span class="chip">mock</span>
           </div>
           <div class="stage-meta">
             <div class="view-toggle" id="viewToggle" role="group" aria-label="Workspace view">
@@ -117,51 +105,31 @@
 
         <div class="stage-body" id="stageBody" data-view="split">
         <div class="canvas" id="canvas" tabindex="-1">
-          <div class="canvas-decor" aria-hidden="true">
-            <svg class="decor-cube decor-cube-a" viewBox="0 0 200 200" fill="none">
-              <path d="M100 14 182 61v78l-82 47-82-47V61l82-47Z" stroke="currentColor" stroke-width="1"/>
-              <path d="M18 61l82 47 82-47M100 108v78" stroke="currentColor" stroke-width="1"/>
-              <path d="M59 38 141 85v78M141 38 59 85v78" stroke="currentColor" stroke-width=".7" opacity=".5"/>
-            </svg>
-            <svg class="decor-cube decor-cube-b" viewBox="0 0 200 200" fill="none">
-              <path d="M100 14 182 61v78l-82 47-82-47V61l82-47Z" stroke="currentColor" stroke-width="1"/>
-              <path d="M18 61l82 47 82-47M100 108v78" stroke="currentColor" stroke-width="1"/>
-            </svg>
-          </div>
-
           <div class="canvas-inner">
             <section class="empty-state" id="emptyState" aria-labelledby="emptyTitle">
-              <div class="empty-mark" aria-hidden="true">
-                <svg viewBox="0 0 32 32" fill="none">
-                  <path d="M16 2.5 28.5 9.5v14L16 30.5 3.5 23.5v-14L16 2.5Z" fill="currentColor" fill-opacity=".05"/>
-                  <path d="M4 9.6 16 16.3l12-6.7L16 2.9 4 9.6Z" fill="currentColor" fill-opacity=".22"/>
-                  <path d="M16 2.5 28.5 9.5v14L16 30.5 3.5 23.5v-14L16 2.5Z" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
-                  <path d="M3.9 9.6 16 16.4l12.1-6.8M16 16.4v14" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
-                </svg>
-              </div>
-              <span class="eyebrow">Mock desktop · no API needed</span>
+              <span class="eyebrow">Mock sandbox · no API calls</span>
               <h1 id="emptyTitle">Watch the agent work.<br>Step in when it matters.</h1>
-              <p>Playback sits between an AI agent and your files. Run the demo to see it read, edit, and pause a risky delete before any files are lost.</p>
+              <p>Playback sits between an agent and your files. Run the demo to see it read, edit, and pause a risky delete.</p>
 
               <ol class="queue" aria-label="Demo sequence">
                 <li>
                   <span class="q-num">01</span>
-                  <span class="q-text"><strong>Read config.json</strong><span>Runs on its own</span></span>
+                  <span class="q-text"><strong>Read config.json</strong><span>Auto-run</span></span>
                   <i class="q-dot q-safe" aria-hidden="true"></i>
                 </li>
                 <li>
                   <span class="q-num">02</span>
-                  <span class="q-text"><strong>Edit app.js</strong><span>Shows the diff</span></span>
+                  <span class="q-text"><strong>Edit app.js</strong><span>Diff</span></span>
                   <i class="q-dot q-safe" aria-hidden="true"></i>
                 </li>
                 <li>
                   <span class="q-num">03</span>
-                  <span class="q-text"><strong>rm -rf /src/components</strong><span>Firewall checkpoint</span></span>
+                  <span class="q-text"><strong>rm -rf /src/components</strong><span>Firewall</span></span>
                   <i class="q-dot q-paused" aria-hidden="true"></i>
                 </li>
                 <li>
                   <span class="q-num">04</span>
-                  <span class="q-text"><strong>git status --short</strong><span>Checks the result</span></span>
+                  <span class="q-text"><strong>git status --short</strong><span>Verify</span></span>
                   <i class="q-dot q-next" aria-hidden="true"></i>
                 </li>
               </ol>
@@ -171,40 +139,89 @@
           </div>
         </div>
 
-          <aside class="sim-screen" id="simScreen" data-activity="idle" aria-label="Simulated agent screen">
-            <header class="sim-head">
-              <span class="eyebrow">Simulated agent screen</span>
-              <span class="sim-live"><i class="sim-live-dot" aria-hidden="true"></i>Live synced</span>
+          <aside class="sim-screen" id="simScreen" data-activity="idle" data-tone="idle" data-focus="none" aria-label="Simulated agent desktop">
+            <header class="win-bar">
+              <span class="win-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="win-name">Agent Desktop</span>
+              <span class="win-tool" id="winTool" data-tone="idle" role="status" aria-live="polite"><i class="win-tool-dot" aria-hidden="true"></i><span id="winToolText">IDLE</span></span>
             </header>
 
-            <section class="sim-panel explorer-panel" aria-labelledby="explorerTitle">
-              <div class="sim-panel-head">
-                <span class="sim-panel-title" id="explorerTitle">Virtual File Explorer</span>
-                <span class="sim-panel-meta" id="explorerCount">16 files</span>
-              </div>
-              <div class="explorer" id="explorer" role="list" aria-label="Virtual file tree"></div>
-            </section>
+            <div class="desk-stage" id="deskStage">
+              <div class="desk-backdrop" aria-hidden="true"><span class="desk-stamp">ACME_STOREFRONT</span></div>
 
-            <section class="sim-panel terminal-panel" aria-labelledby="terminalTitle">
-              <div class="sim-panel-head">
-                <span class="sim-panel-title" id="terminalTitle">Live Mini-Terminal</span>
-                <span class="sim-panel-meta">acme-storefront</span>
-              </div>
-              <div class="terminal" id="terminal" role="log" aria-live="polite" aria-label="Terminal output"></div>
-              <form class="term-form" id="termForm" autocomplete="off">
-                <label class="sr-only" for="termInput">Run a command in the mock workspace</label>
-                <span class="term-prompt" aria-hidden="true">$</span>
-                <input class="term-input" id="termInput" name="command" type="text" maxlength="160" placeholder="Type a command… (ls, cat config.json, rm config.json)" spellcheck="false" autocapitalize="off" enterkeyhint="send">
-                <button class="term-send" type="submit" aria-label="Run command" title="Run command">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M12 6l6 6-6 6"/></svg>
+              <section class="desk-window files-window" id="winFiles" data-app="files" data-open="true" data-minimized="false" data-focused="false" aria-labelledby="filesTitle">
+                <header class="win-titlebar" data-drag="files">
+                  <span class="win-app-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg></span>
+                  <span class="win-app-name" id="filesTitle">Files</span>
+                  <span class="win-meta" id="explorerCount">16 files</span>
+                  <span class="win-btns">
+                    <button type="button" class="wbtn" data-win="files" data-act="min" aria-label="Minimize Files" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="files" data-act="close" aria-label="Close Files" title="Close"><i aria-hidden="true"></i></button>
+                  </span>
+                </header>
+                <div class="explorer" id="explorer" role="list" aria-label="Virtual file tree"></div>
+              </section>
+
+              <section class="desk-window editor-window" id="winEditor" data-app="editor" data-open="true" data-minimized="false" data-focused="false" aria-labelledby="editorTitle">
+                <header class="win-titlebar" data-drag="editor">
+                  <span class="win-app-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 8-4 4 4 4M15 8l4 4-4 4M13.5 5l-3 14"/></svg></span>
+                  <span class="win-app-name" id="editorTitle">Editor</span>
+                  <span class="pane-label" id="editorLabel"></span>
+                  <span class="win-meta" id="editorMeta">app.js · 15 lines</span>
+                  <span class="win-btns">
+                    <button type="button" class="wbtn" data-win="editor" data-act="min" aria-label="Minimize Editor" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="editor" data-act="close" aria-label="Close Editor" title="Close"><i aria-hidden="true"></i></button>
+                  </span>
+                </header>
+                <div class="ed-tabs" id="edTabs" role="tablist" aria-label="Open files"></div>
+                <div class="editor" id="editor" tabindex="0" aria-label="Code editor"></div>
+              </section>
+
+              <section class="desk-window terminal-window" id="winTerminal" data-app="terminal" data-open="true" data-minimized="false" data-focused="false" aria-labelledby="terminalTitle">
+                <header class="win-titlebar" data-drag="terminal">
+                  <span class="win-app-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg></span>
+                  <span class="win-app-name" id="terminalTitle">Terminal</span>
+                  <span class="pane-label" id="terminalLabel"></span>
+                  <span class="win-meta">bash · mock</span>
+                  <span class="win-btns">
+                    <button type="button" class="wbtn" data-win="terminal" data-act="min" aria-label="Minimize Terminal" title="Minimize"><i aria-hidden="true"></i></button>
+                    <button type="button" class="wbtn" data-win="terminal" data-act="close" aria-label="Close Terminal" title="Close"><i aria-hidden="true"></i></button>
+                  </span>
+                </header>
+                <div class="terminal" id="terminal" role="log" aria-live="polite" aria-label="Terminal output"></div>
+                <form class="term-form" id="termForm" autocomplete="off">
+                  <label class="sr-only" for="termInput">Run a command in the mock workspace</label>
+                  <span class="term-prompt" aria-hidden="true">$</span>
+                  <input class="term-input" id="termInput" name="command" type="text" maxlength="160" placeholder="Run a command… (ls, rm config.json)" spellcheck="false" autocapitalize="off" enterkeyhint="send">
+                  <button class="term-send" type="submit" aria-label="Run command" title="Run command">
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h13M12 6l6 6-6 6"/></svg>
+                  </button>
+                </form>
+              </section>
+            </div>
+
+            <footer class="taskbar">
+              <span class="taskbar-brand">acme-storefront</span>
+              <div class="taskbar-apps" id="taskbarApps" role="group" aria-label="Desktop apps">
+                <button type="button" class="task-btn" data-win="files" data-open="true" data-running="true" data-active="false" aria-pressed="false" title="Files">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2.5h8a2 2 0 0 1 2 2V17a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+                  <span>Files</span>
                 </button>
-              </form>
-            </section>
+                <button type="button" class="task-btn" data-win="editor" data-open="true" data-running="true" data-active="false" aria-pressed="false" title="Editor">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 8-4 4 4 4M15 8l4 4-4 4M13.5 5l-3 14"/></svg>
+                  <span>Editor</span>
+                </button>
+                <button type="button" class="task-btn" data-win="terminal" data-open="true" data-running="true" data-active="false" aria-pressed="false" title="Terminal">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>
+                  <span>Terminal</span>
+                </button>
+              </div>
+            </footer>
           </aside>
         </div>
       </section>
 
-      <section class="timeline glass" aria-label="Action timeline">
+      <section class="timeline" aria-label="Action timeline">
         <div class="transport">
           <button class="transport-btn" id="playBtn" type="button" aria-label="Run demo sequence" title="Run demo sequence">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8.5 5.4v13.2L19 12 8.5 5.4Z" fill="currentColor"/></svg>
@@ -251,7 +268,7 @@
         </div>
       </div>
 
-      <p class="fw-desc" id="fwDesc">The agent wants to run a command that permanently deletes this folder. Once it runs, the files cannot be recovered.</p>
+      <p class="fw-desc" id="fwDesc">Deletes 14 files in /src/components. This cannot be undone.</p>
 
       <div class="fw-command">
         <span class="fw-prompt" aria-hidden="true">$</span>
@@ -269,7 +286,7 @@
         <button class="btn btn-block" id="fwBlock" type="button">Block</button>
         <button class="btn btn-allow" id="fwAllow" type="button">Allow Once</button>
       </div>
-      <p class="fw-hint">Block keeps the files and lets the agent continue. Allow Once deletes them now.</p>
+      <p class="fw-hint">Block keeps the files. Allow runs the command once.</p>
     </div>
   </dialog>
 
@@ -292,7 +309,7 @@
         </button>
       </div>
 
-      <p class="fw-desc">Use Mock Mode for the built-in demo. Or connect a real model with your own API key and chat with it directly from this page.</p>
+      <p class="fw-desc">Mock for the built-in demo. Or use your own API key.</p>
 
       <span class="eyebrow set-label" id="setProvidersLabel">Chat provider</span>
       <div class="set-providers" id="setProviders" role="radiogroup" aria-labelledby="setProvidersLabel">
@@ -315,7 +332,7 @@
 
       <p class="set-note" id="setNote">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="1.6"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg>
-        <span>Keys stay in your browser and are never sent to our servers.</span>
+        <span>Keys stay in this browser.</span>
       </p>
 
       <p class="set-error" id="setError" role="alert" hidden></p>

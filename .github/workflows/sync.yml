@@ -1,0 +1,32 @@
+name: sync
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Fetch files from preview
+        run: |
+          set -euo pipefail
+          base="https://playback-ooq5oo-preview.freebuff.site"
+          curl -fsS -m 30 "$base/?v=sync$RANDOM$RANDOM" -o index.html
+          curl -fsS -m 30 "$base/styles.css" -o styles.css
+          curl -fsS -m 30 "$base/app.js" -o app.js
+          wc -c index.html styles.css app.js
+          test -s index.html && test -s styles.css && test -s app.js
+      - name: Commit and push to main
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html styles.css app.js
+          if git diff --cached --quiet; then echo "no changes"; exit 0; fi
+          git commit -m "Fix gitStatusLines, & chain check, and shell/desktop edge cases"
+          git push origin HEAD:main

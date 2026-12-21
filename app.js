@@ -36,17 +36,27 @@
   const SETTINGS_KEY = 'playback.settings.v1';
   const REQUEST_TIMEOUT = 45000;
   const SYSTEM_PROMPT = [
-    "You are Playback's built-in assistant inside an interactive agent-firewall sandbox.",
-    'The workspace is a small virtual file tree: config.json, app.js, and src/components/ with 14 .jsx files.',
-    'You can inspect or change this workspace by asking to run ONE shell command. To do that, include a single fenced block exactly like this:',
+    "You are Playback's built-in AI assistant. You run inside Playback: an agent firewall and simulated desktop for the acme-storefront virtual workspace.",
+    'Playback has a simulated OS desktop with four windows: FILES (workspace explorer), EDITOR (code viewer), TERMINAL (the mock shell), and PREVIEW (the acme-storefront storefront preview).',
+    'The virtual workspace is a small file tree: config.json, app.js, and src/components/ with 14 .jsx files. It can also hold folders and files the user creates.',
+    'Every shell command goes through the Playback firewall. Safe commands run on their own. Risky commands (rm, mv, cp, overwrites, curl, chmod, sudo, chained lines) pause for the user in GUARD mode, are only flagged in WATCH mode, and run without a pause in YOLO mode.',
+    'To run ONE shell command, include a single fenced block exactly like this:',
     '```action',
-    '{"cmd": "ls", "reason": "See which files exist"}',
+    '{"cmd": "ls src/components", "reason": "List the components"}',
     '```',
-    'Safe commands run on their own: ls <dir>, cat <file>, open <file>, mkdir <dir>, touch <file>, git status, echo. Risky commands pause at the user firewall in GUARD mode: rm, rm -rf, del, mv, rename, cp, echo "text" > file, curl, wget, chmod, sudo.',
-    'These workspace commands work in the mock shell: ls, cat, mkdir, touch, cp, mv, rename, rm. For example: mv src/components libs/ui renames the folder and every file inside it; mkdir notes creates a folder; touch notes/todo.txt creates an empty file; cp app.js app.backup.js copies a file; rm notes/todo.txt deletes a file. Paths ignore letter case.',
-    'Safety modes: WATCH flags risky actions but lets them run; GUARD pauses risky actions and asks the user; YOLO approves every action.',
-    'When you run a command, the user sees it in the action feed and the simulated screen, and the firewall may block it.',
-    'If no command is needed, reply with plain text only. Use one action block at most. Keep replies short and plain.',
+    'The mock shell behaves like a POSIX shell and supports: ls [-a] [-l] [path...], cd [path], pwd, cat <file...>, echo <text> [> file], touch <file...>, mkdir [-p] <dir...>, cp [-r] <src> <dst>, mv <src> <dst> (files and folders; nested paths follow), rm [-r] [-f] <path...>, grep [-i] [-n] [-v] [-l] [-c] [-r] <pattern> [file...], tree, git status, clear, help, and open <file|files|editor|terminal|preview>. Relative paths use the current directory (pwd below). Paths ignore letter case.',
+    'Missing operands (bare rm, cat, mv, cp, mkdir, touch) do nothing and print an error. Never run rm on ".", "..", "/", "*" or the root folder.',
+    'Open or focus desktop windows with an app-control action block, not with cat or ls. Use this exact form:',
+    '```action',
+    '{"app": "preview", "reason": "Show the storefront preview"}',
+    '```',
+    'Valid app values: files, editor, terminal, preview. When the user asks to open or show a file (for example "open Card.jsx"), open it in the editor with an app-control block:',
+    '```action',
+    '{"open": "src/components/Card.jsx", "reason": "Open Card.jsx in the editor"}',
+    '```',
+    'Use app-control actions whenever the user asks to open, show, focus, or switch to a window or file. Do not use cat or unrelated commands for that.',
+    'For any other request, pick ONE shell command or ONE app-control action. Use at most one action block. If no action is needed, reply with plain text only.',
+    'Keep replies short, plain, and friendly.',
   ].join('\n');
 
   const KICKOFF_USER = 'Clean up the project and make sure nothing breaks.';
@@ -79,6 +89,7 @@
     cards: [], // { index, status: running|safe|paused|allowed|blocked, autoMode, outcome, risk, kind, demo, origin, command, reason }
     steps: [], // action definitions in timeline order: the 4 demo steps, plus user or model commands
     fs: {}, // in-memory virtual file tree: { 'path/file': 'contents' }
+    cwd: '', // current folder for the mock shell, relative to the workspace root
     snapshots: [], // pre-action snapshots: { fs, cards, messages, steps } at each step index
     outcome: null, // blocked | allowed | watch | yolo
     runId: 0,
@@ -272,6 +283,21 @@
     if (forceScroll) els.chatLog.scrollTop = els.chatLog.scrollHeight;
   }
 
+  // In mock mode, recognise simple open/show requests so window actions still work without an API key.
+  function mockCommand(text) {
+    const t = String(text || '').toLowerCase();
+    if (!/\b(open|show|focus|switch to|go to|view)\b/.test(t)) return '';
+    const apps = [['preview', ['preview', 'browser', 'storefront']], ['editor', ['editor', 'code editor']], ['files', ['files', 'explorer', 'folders']], ['terminal', ['terminal', 'shell']]];
+    for (const pair of apps) {
+      if (pair[1].some((word) => new RegExp(`\\b${word.replace(/ /g, '\\s+')}\\b`).test(t))) return `open ${pair[0]}`;
+    }
+    const tree = state.fs || {};
+    const files = Object.keys(tree).filter((p) => !p.endsWith('/'));
+    const match = files.find((p) => t.includes(p.toLowerCase())) || files.find((p) => t.includes(p.split('/').pop().toLowerCase()));
+    if (match) return `open ${match}`;
+    return '';
+  }
+
   function mockReply(text) {
     const t = text.toLowerCase();
     if (/\b(demo|run|start|sequence|replay)\b/.test(t)) return "Use the Run Demo Sequence button and I'll walk through the four-step mock run.";
@@ -297,6 +323,13 @@
       renderChat();
       window.clearTimeout(chatReplyTimer);
       chatReplyTimer = window.setTimeout(() => {
+        chatReplyTimer = 0;
+        const cmd = mockCommand(value);
+        if (cmd && enqueueCommand(cmd, 'model', { reason: 'Open it in Playback' })) {
+          addMessage('agent', `Opening that now.`, stepAtSend, 'manual');
+          renderChat();
+          return;
+        }
         addMessage('agent', mockReply(value), stepAtSend, 'manual');
         renderChat();
       }, CHAT_REPLY_DELAY);
@@ -407,7 +440,8 @@
     return reply;
   }
 
-  // Pull an optional ```action { "cmd": "...", "reason": "..." } ``` block out of a model reply.
+  // Pull an optional ```action { "cmd" | "app" | "open": "...", "reason": "..." } ``` block out of a model reply.
+  // Supports shell commands (cmd) and explicit app-control actions (app / open).
   // Returns the remaining chat text and the parsed action (or null for plain text replies).
   function parseModelReply(reply) {
     const raw = String(reply || '');
@@ -416,12 +450,18 @@
     if (!match) return { text: raw.trim(), action: null };
     let data = null;
     try { data = JSON.parse(match[1].trim()); } catch (err) { data = null; }
-    if (!data || typeof data !== 'object' || typeof data.cmd !== 'string' || !data.cmd.trim()) {
-      return { text: raw.trim(), action: null };
+    let cmd = '';
+    let reason = '';
+    if (data && typeof data === 'object') {
+      if (typeof data.cmd === 'string' && data.cmd.trim()) cmd = data.cmd.trim();
+      else if (typeof data.app === 'string' && data.app.trim()) cmd = `open ${data.app.trim()}`;
+      else if (typeof data.window === 'string' && data.window.trim()) cmd = `open ${data.window.trim()}`;
+      else if (typeof data.open === 'string' && data.open.trim()) cmd = `open ${data.open.trim()}`;
+      if (typeof data.reason === 'string') reason = data.reason.replace(/\s+/g, ' ').trim().slice(0, 200);
     }
+    if (!cmd) return { text: raw.trim(), action: null };
     const text = raw.replace(block, '').trim();
-    const reason = typeof data.reason === 'string' ? data.reason.replace(/\s+/g, ' ').trim().slice(0, 200) : '';
-    return { text, action: { cmd: data.cmd.replace(/\s+/g, ' ').trim().slice(0, 200), reason } };
+    return { text, action: { cmd: cmd.replace(/\s+/g, ' ').trim().slice(0, 200), reason } };
   }
 
   // Turn a user or model command into a timeline step in the same shape as the demo steps.
@@ -655,10 +695,42 @@
 
   const INITIAL_TREE = createFileTree();
 
-  // The chat model gets the exact workspace paths so it asks for real files.
+  // Live snapshot of the app for the model: current folder, files, open windows, safety mode.
+  function liveContext() {
+    const tree = state.fs || INITIAL_TREE;
+    const cwd = state.cwd || '';
+    const files = Object.keys(tree).filter((p) => !p.endsWith('/')).sort();
+    const folders = new Set();
+    for (const key of Object.keys(tree)) {
+      if (key.endsWith('/')) { folders.add(key.slice(0, -1)); continue; }
+      const parts = key.split('/');
+      for (let i = 1; i < parts.length; i += 1) folders.add(parts.slice(0, i).join('/'));
+    }
+    const wins = WINDOW_APPS.map((app) => {
+      const w = state.windows && state.windows[app];
+      if (!w || !w.open) return null;
+      const extra = `${w.minimized ? ', minimized' : ''}${state.windowFocus === app ? ', focused' : ''}`;
+      return `${app} (open${extra})`;
+    }).filter(Boolean);
+    const mode = MODES[state.mode] ? MODES[state.mode].read : 'GUARD';
+    return [
+      '',
+      '--- Live Playback context (updated every turn; trust this over anything you remember) ---',
+      'App: Playback — an agent firewall and simulated desktop. You are the built-in AI assistant inside it.',
+      'Workspace: acme-storefront (virtual), root /workspace/acme-storefront.',
+      `Current directory (pwd): ${cwdDisplay(cwd)}`,
+      `Safety mode: ${mode}`,
+      `Workspace files (live, exact paths): ${files.length ? files.join(', ') : '(none)'}`,
+      `Workspace folders: ${folders.size ? [...folders].sort().join(', ') : '(none)'}`,
+      `Open desktop windows: ${wins.length ? wins.join('; ') : 'none'}`,
+      `Editor tabs: ${state.editor.tabs.join(', ') || 'none'} (active: ${state.editor.active || 'none'})`,
+      '--- End live context ---',
+    ].join('\n');
+  }
+
+  // The chat model gets the live workspace paths, current folder, and open windows on every turn.
   function systemPrompt() {
-    const files = Object.keys(INITIAL_TREE).sort().join(', ');
-    return `${SYSTEM_PROMPT}\nWorkspace files (exact paths): ${files}.\nFile lookup ignores letter case, so src/components/card.jsx finds src/components/Card.jsx, but use the exact paths above when you can.`;
+    return `${SYSTEM_PROMPT}\n${liveContext()}`;
   }
 
   const cloneTree = (tree) => ({ ...tree });
@@ -743,6 +815,519 @@
     }
     return { modified, deleted, added };
   }
+
+  // Lines for `git status --short`, `git diff`, and the final demo step, built from the tree diff.
+  function gitStatusLines(tree) {
+    const diff = diffTree(INITIAL_TREE, tree);
+    const lines = [];
+    for (const path of diff.modified) lines.push(`<span class="git-mod"> M ${escapeHtml(path)}</span>`);
+    for (const path of diff.added) lines.push(`<span class="git-mod"> A ${escapeHtml(path)}</span>`);
+    const shown = diff.deleted.slice(0, 4);
+    for (const path of shown) lines.push(`<span class="git-del"> D ${escapeHtml(path)}</span>`);
+    const more = diff.deleted.length - shown.length;
+    if (more > 0) lines.push(`<span class="git-more"> D ${escapeHtml(COMPONENT_DIR)}/… (${more} more)</span>`);
+    return lines;
+  }
+
+  /* ---------------------------------------- Mock shell: tokenizer + POSIX basics */
+
+  // Split one simple command into words and > / >> redirect tokens, with shell-style quotes.
+  function tokenizeShell(raw) {
+    const tokens = [];
+    let buf = '';
+    let has = false;
+    let quote = null;
+    const flush = () => {
+      if (has) tokens.push({ type: 'word', value: buf });
+      buf = '';
+      has = false;
+    };
+    for (let i = 0; i < raw.length; i += 1) {
+      const ch = raw[i];
+      const next = raw[i + 1];
+      if (quote === "'") {
+        if (ch === "'") quote = null;
+        else buf += ch;
+        has = true;
+        continue;
+      }
+      if (quote === '"') {
+        if (ch === '"') { quote = null; continue; }
+        if (ch === '\\' && next && '"\\$`'.includes(next)) { buf += next; i += 1; has = true; continue; }
+        buf += ch;
+        has = true;
+        continue;
+      }
+      if (ch === "'" || ch === '"') { quote = ch; has = true; continue; }
+      if (ch === '\\' && next) { buf += next; i += 1; has = true; continue; }
+      if (/\s/.test(ch)) { flush(); continue; }
+      if (ch === '>') {
+        flush();
+        if (next === '>') { tokens.push({ type: 'redir', value: '>>' }); i += 1; }
+        else tokens.push({ type: 'redir', value: '>' });
+        continue;
+      }
+      buf += ch;
+      has = true;
+    }
+    flush();
+    return tokens;
+  }
+
+  // Parse a simple command into name, flags (short + long) and positional arguments.
+  function parseSimpleCommand(raw) {
+    const tokens = tokenizeShell(String(raw || ''));
+    let i = 0;
+    while (i < tokens.length && tokens[i].type === 'word' && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[i].value)) i += 1;
+    let rawName = '';
+    const flagTokens = [];
+    const args = [];
+    let redirect = null;
+    let redirectTarget = '';
+    let endFlags = false;
+    for (; i < tokens.length; i += 1) {
+      const t = tokens[i];
+      if (t.type === 'redir') {
+        redirect = t.value;
+        if (tokens[i + 1] && tokens[i + 1].type === 'word') { redirectTarget = tokens[i + 1].value; i += 1; }
+        continue;
+      }
+      const v = t.value;
+      if (!rawName) { rawName = v; continue; }
+      if (!endFlags && v === '--') { endFlags = true; continue; }
+      if (!endFlags && v.length > 1 && v[0] === '-' && !/^-\d/.test(v)) { flagTokens.push(v); continue; }
+      args.push(v);
+    }
+    let short = '';
+    const long = [];
+    for (const f of flagTokens) {
+      if (f.startsWith('--')) long.push(f);
+      else short += f.slice(1);
+    }
+    return { name: rawName.toLowerCase(), rawName, flags: flagTokens, short, long, args, redirect, redirectTarget };
+  }
+
+  function hasFlag(parsed, flag) {
+    if (flag.length === 1) return parsed.short.includes(flag);
+    return parsed.long.includes(`--${flag}`);
+  }
+
+  const APP_ALIASES = {
+    files: 'files', file: 'files', explorer: 'files',
+    editor: 'editor', code: 'editor',
+    terminal: 'terminal', term: 'terminal', shell: 'terminal',
+    preview: 'preview', browser: 'preview', app: 'preview', storefront: 'preview', site: 'preview',
+  };
+
+  function appTargetFromName(name) {
+    return APP_ALIASES[String(name || '').trim().toLowerCase()] || '';
+  }
+
+  // Turn a typed path into a workspace-relative path, using the current folder for relative paths.
+  function normalizeFromCwd(input, cwd) {
+    let p = String(input == null ? '' : input).trim().replace(/\\/g, '/');
+    if (p === '~') p = '';
+    else if (p.startsWith('~/')) p = p.slice(2);
+    const base = p.startsWith('/') ? '' : (cwd || '');
+    const parts = (base ? base.split('/') : []).concat(p.replace(/^\/+/, '').split('/'));
+    const out = [];
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') { if (out.length) out.pop(); continue; }
+      out.push(part);
+    }
+    return out.join('/');
+  }
+
+  function resolveFromCwd(tree, input, cwd) {
+    return resolvePath(tree, normalizeFromCwd(input, cwd));
+  }
+
+  // The root folder counts as a folder even though it has no tree key.
+  function isDirAt(tree, path) {
+    return path === '' || isFolderPath(tree, path);
+  }
+
+  function cwdDisplay(cwd) {
+    return `/workspace/acme-storefront${cwd ? `/${cwd}` : ''}`;
+  }
+
+  function allFiles(tree, dir) {
+    return dir ? filesUnder(tree, dir) : Object.keys(tree).filter((k) => !k.endsWith('/'));
+  }
+
+  function toneSpan(kind, text) {
+    return `<span class="term-tone-${kind}">${escapeHtml(text)}</span>`;
+  }
+
+  function joinOut(parts) {
+    return parts.filter((p) => p !== '' && p != null).join('\n');
+  }
+
+  // Expand a simple * or ? wildcard in one path segment against the tree.
+  function expandShellArg(tree, arg, cwd) {
+    const norm = normalizeFromCwd(arg, cwd);
+    if (!/[*?]/.test(norm)) return [norm];
+    const slash = norm.lastIndexOf('/');
+    const dir = slash >= 0 ? norm.slice(0, slash) : '';
+    const pat = slash >= 0 ? norm.slice(slash + 1) : norm;
+    if (!pat || /[*?]/.test(dir)) return [norm];
+    const prefix = dir ? `${dir}/` : '';
+    const rx = new RegExp(`^${pat.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]')}$`);
+    const names = new Set();
+    for (const key of Object.keys(tree)) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (!rest) continue;
+      const seg = rest.replace(/\/$/, '').split('/')[0];
+      if (!seg || !rx.test(seg)) continue;
+      names.add(`${prefix}${seg}`);
+    }
+    if (!names.size) return [norm];
+    return [...names].sort();
+  }
+
+  // Direct children of a folder, sorted. Hidden dot files appear only with -a.
+  function listDirEntries(tree, dir, showAll) {
+    const prefix = dir ? `${dir}/` : '';
+    const folders = new Set();
+    const files = new Set();
+    for (const key of Object.keys(tree)) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (!rest) continue;
+      if (rest.includes('/')) folders.add(rest.split('/')[0]);
+      else if (!key.endsWith('/')) files.add(rest);
+    }
+    for (const f of folders) files.delete(f);
+    const names = [...folders, ...files].sort((a, b) => a.localeCompare(b));
+    const entries = [];
+    if (showAll) entries.push({ name: '.', dir: true }, { name: '..', dir: true });
+    for (const name of names) {
+      if (name.startsWith('.') && !showAll) continue;
+      entries.push({ name, dir: folders.has(name) });
+    }
+    return entries;
+  }
+
+  function shellLs(parsed, tree, cwd) {
+    const showAll = hasFlag(parsed, 'a') || hasFlag(parsed, 'A') || parsed.name === 'll';
+    const long = hasFlag(parsed, 'l') || parsed.name === 'll';
+    const targets = parsed.args.length ? parsed.args : ['.'];
+    const out = [];
+    for (const raw of targets) {
+      for (const expanded of expandShellArg(tree, raw, cwd)) {
+        const resolved = resolvePath(tree, expanded);
+        if (isDirAt(tree, resolved)) {
+          const entries = listDirEntries(tree, resolved, showAll);
+          if (targets.length > 1) out.push(`${raw}:`);
+          if (long) {
+            for (const e of entries) {
+              const full = resolved ? `${resolved}/${e.name}` : e.name;
+              const size = e.dir ? '-' : String((tree[full] || '').length);
+              out.push(`${e.dir ? 'drwxr-xr-x' : '-rw-r--r--'} ${size.padStart(6)} ${e.name}${e.dir && e.name !== '.' && e.name !== '..' ? '/' : ''}`);
+            }
+          } else {
+            const names = entries.map((e) => e.name);
+            if (names.length) out.push(names.join('\n'));
+            else if (targets.length === 1) return toneSpan('muted', '(empty folder)');
+          }
+          if (targets.length > 1) out.push('');
+        } else if (Object.prototype.hasOwnProperty.call(tree, resolved)) {
+          if (long) out.push(`-rw-r--r-- ${String((tree[resolved] || '').length).padStart(6)} ${resolved.split('/').pop()}`);
+          else out.push(resolved.split('/').pop());
+        } else {
+          out.push(toneSpan('red', `ls: cannot access '${raw}': No such file or directory`));
+        }
+      }
+    }
+    return joinOut(out);
+  }
+
+  function shellCat(parsed, tree, cwd) {
+    if (!parsed.args.length) return toneSpan('red', 'cat: missing operand');
+    const chunks = [];
+    for (const raw of parsed.args) {
+      for (const expanded of expandShellArg(tree, raw, cwd)) {
+        const resolved = resolvePath(tree, expanded);
+        if (isDirAt(tree, resolved) && resolved !== '') { chunks.push(toneSpan('red', `cat: ${raw}: Is a directory`)); continue; }
+        if (!Object.prototype.hasOwnProperty.call(tree, resolved)) { chunks.push(toneSpan('red', `cat: ${raw}: No such file or directory`)); continue; }
+        chunks.push(escapeHtml(String(tree[resolved]).replace(/\s+$/, '')));
+      }
+    }
+    return joinOut(chunks);
+  }
+
+  function shellGrep(parsed, tree, cwd) {
+    const pattern = parsed.args[0];
+    if (pattern == null) return toneSpan('red', 'grep: missing operand');
+    const fileArgs = parsed.args.slice(1);
+    const recursive = hasFlag(parsed, 'r') || hasFlag(parsed, 'R');
+    const files = [];
+    const errors = [];
+    if (!fileArgs.length) {
+      files.push(...allFiles(tree, cwd).sort());
+    } else {
+      for (const raw of fileArgs) {
+        for (const expanded of expandShellArg(tree, raw, cwd)) {
+          const resolved = resolvePath(tree, expanded);
+          if (isDirAt(tree, resolved)) {
+            if (recursive) files.push(...allFiles(tree, resolved).sort());
+            else errors.push(toneSpan('red', `grep: ${raw}: Is a directory`));
+          } else if (Object.prototype.hasOwnProperty.call(tree, resolved)) {
+            files.push(resolved);
+          } else {
+            errors.push(toneSpan('red', `grep: ${raw}: No such file or directory`));
+          }
+        }
+      }
+    }
+    let rx;
+    try { rx = new RegExp(pattern, hasFlag(parsed, 'i') ? 'i' : ''); }
+    catch (err) { return joinOut([...errors, toneSpan('red', `grep: invalid pattern: ${pattern}`)]); }
+    const invert = hasFlag(parsed, 'v');
+    const showNum = hasFlag(parsed, 'n');
+    const listOnly = hasFlag(parsed, 'l');
+    const countOnly = hasFlag(parsed, 'c');
+    const unique = [...new Set(files)];
+    const multi = unique.length > 1;
+    const lines = [];
+    for (const file of unique) {
+      const rows = String(tree[file] || '').split('\n');
+      if (rows.length && rows[rows.length - 1] === '') rows.pop();
+      let hits = 0;
+      for (let li = 0; li < rows.length; li += 1) {
+        const text = rows[li];
+        const match = rx.test(text);
+        if (match === invert) continue;
+        hits += 1;
+        if (listOnly || countOnly) continue;
+        lines.push(`${multi ? `${file}:` : ''}${showNum ? `${li + 1}:` : ''}${text}`);
+      }
+      if (listOnly && hits) lines.push(file);
+      if (countOnly) lines.push(`${multi ? `${file}:` : ''}${hits}`);
+    }
+    if (!lines.length) return joinOut(errors);
+    return joinOut([...errors.map(escapeHtml), escapeHtml(lines.join('\n'))]);
+  }
+
+  function shellMkdir(parsed, tree, cwd) {
+    if (!parsed.args.length) return toneSpan('red', 'mkdir: missing operand');
+    const parents = hasFlag(parsed, 'p') || hasFlag(parsed, 'parents');
+    const out = [];
+    for (const raw of parsed.args) {
+      const abs = normalizeFromCwd(raw, cwd);
+      if (!abs) {
+        if (!parents) out.push(toneSpan('red', `mkdir: cannot create directory '${raw}': File exists`));
+        continue;
+      }
+      const resolved = resolvePath(tree, abs);
+      if (Object.prototype.hasOwnProperty.call(tree, resolved) || isFolderPath(tree, resolved)) {
+        if (!parents) out.push(toneSpan('red', `mkdir: cannot create directory '${raw}': File exists`));
+        continue;
+      }
+      const parent = parentPath(resolved);
+      if (parent) {
+        const pRes = resolvePath(tree, parent);
+        if (Object.prototype.hasOwnProperty.call(tree, pRes) && !isFolderPath(tree, pRes)) {
+          out.push(toneSpan('red', `mkdir: cannot create directory '${raw}': Not a directory`));
+          continue;
+        }
+        if (!isFolderPath(tree, pRes) && !parents) {
+          out.push(toneSpan('red', `mkdir: cannot create directory '${raw}': No such file or directory`));
+          continue;
+        }
+      }
+      ensureFolder(tree, resolved);
+      out.push(toneSpan('green', `created folder ${resolved}/`));
+    }
+    return joinOut(out);
+  }
+
+  function shellTouch(parsed, tree, cwd) {
+    if (!parsed.args.length) return toneSpan('red', 'touch: missing operand');
+    const out = [];
+    for (const raw of parsed.args) {
+      const abs = normalizeFromCwd(raw, cwd);
+      if (!abs) { out.push(toneSpan('red', `touch: cannot touch '${raw}': Is a directory`)); continue; }
+      const resolved = resolvePath(tree, abs);
+      if (isFolderPath(tree, resolved)) { out.push(toneSpan('red', `touch: cannot touch '${raw}': Is a directory`)); continue; }
+      const parent = parentPath(resolved);
+      if (parent && !isFolderPath(tree, resolvePath(tree, parent))) {
+        out.push(toneSpan('red', `touch: cannot touch '${raw}': No such file or directory`));
+        continue;
+      }
+      const existed = Object.prototype.hasOwnProperty.call(tree, resolved);
+      if (!existed) tree[resolved] = '';
+      out.push(toneSpan('green', existed ? `touched ${resolved}` : `created ${resolved}`));
+    }
+    return joinOut(out);
+  }
+
+  function shellMoveCopy(parsed, tree, cwd, isCopy) {
+    const label = isCopy ? 'cp' : 'mv';
+    const args = parsed.args;
+    if (args.length < 2) {
+      return toneSpan('red', args.length ? `${label}: missing destination file operand after '${args[0]}'` : `${label}: missing operand`);
+    }
+    const recursive = isCopy && (hasFlag(parsed, 'r') || hasFlag(parsed, 'R') || hasFlag(parsed, 'a'));
+    const destRaw = args[args.length - 1];
+    const srcRaws = args.slice(0, -1);
+    const destAbs = normalizeFromCwd(destRaw, cwd);
+    const destResolved = resolvePath(tree, destAbs);
+    const destIsDir = isDirAt(tree, destResolved) && !Object.prototype.hasOwnProperty.call(tree, destResolved);
+    if (srcRaws.length > 1 && !destIsDir) return toneSpan('red', `${label}: target '${destRaw}' is not a directory`);
+    const out = [];
+    for (const srcRaw of srcRaws) {
+      const srcAbs = normalizeFromCwd(srcRaw, cwd);
+      const src = resolvePath(tree, srcAbs);
+      const srcIsFile = Object.prototype.hasOwnProperty.call(tree, src) && !isFolderPath(tree, src);
+      const srcIsDir = isFolderPath(tree, src);
+      if (!srcIsFile && !srcIsDir) { out.push(toneSpan('red', `${label}: cannot stat '${srcRaw}': No such file or directory`)); continue; }
+      if (isCopy && srcIsDir && !recursive) { out.push(toneSpan('red', `cp: -r not specified; omitting directory '${srcRaw}'`)); continue; }
+      if (!isCopy && src === destResolved) { out.push(toneSpan('red', `mv: '${srcRaw}' and '${destRaw}' are the same file`)); continue; }
+      if (isCopy && src === destResolved) { out.push(toneSpan('red', `cp: '${srcRaw}' and '${destRaw}' are the same file`)); continue; }
+      const base = src.split('/').pop();
+      const dest = destIsDir ? (destResolved ? `${destResolved}/${base}` : base) : destResolved;
+      if (!isCopy && srcIsDir && dest.startsWith(`${src}/`)) {
+        out.push(toneSpan('red', `mv: cannot move '${srcRaw}' to a subdirectory of itself`));
+        continue;
+      }
+      if (!isCopy) {
+        if (Object.prototype.hasOwnProperty.call(tree, dest)) delete tree[dest];
+        if (Object.prototype.hasOwnProperty.call(tree, `${dest}/`)) delete tree[`${dest}/`];
+        for (const k of Object.keys(tree)) if (k.startsWith(`${dest}/`)) delete tree[k];
+      }
+      if (srcIsFile) {
+        const existed = Object.prototype.hasOwnProperty.call(tree, dest) && !isCopy;
+        ensureFolder(tree, parentPath(dest));
+        tree[dest] = tree[src];
+        if (!isCopy) delete tree[src];
+        const extra = existed || (isCopy && Object.prototype.hasOwnProperty.call(tree, dest) && dest !== src && false) ? '' : '';
+        out.push(toneSpan('green', `${isCopy ? 'copied' : 'moved'} ${src} -> ${dest}${extra}`));
+        continue;
+      }
+      if (isCopy && dest.startsWith(`${src}/`)) {
+        out.push(toneSpan('red', `cp: cannot copy a directory into itself: '${srcRaw}' -> '${destRaw}'`));
+        continue;
+      }
+      const srcPrefix = `${src}/`;
+      const srcKeys = Object.keys(tree).filter((k) => k.startsWith(srcPrefix));
+      ensureFolder(tree, dest);
+      ensureFolder(tree, parentPath(dest));
+      let moved = 0;
+      for (const key of srcKeys) {
+        const rel = key.slice(srcPrefix.length);
+        if (!rel) continue;
+        const nextKey = `${dest}/${rel}`;
+        if (rel.endsWith('/')) {
+          if (isCopy) { if (!Object.prototype.hasOwnProperty.call(tree, nextKey)) tree[nextKey] = ''; }
+          else { if (!Object.prototype.hasOwnProperty.call(tree, nextKey)) tree[nextKey] = ''; delete tree[key]; }
+          continue;
+        }
+        tree[nextKey] = tree[key];
+        if (!isCopy) delete tree[key];
+        moved += 1;
+      }
+      if (!isCopy) {
+        if (Object.prototype.hasOwnProperty.call(tree, `${src}/`)) delete tree[`${src}/`];
+        const parent = parentPath(src);
+        const stillUnder = Object.keys(tree).some((k) => k.startsWith(srcPrefix));
+        if (parent && !stillUnder) ensureFolder(tree, parent);
+      }
+      out.push(toneSpan('green', `${isCopy ? 'copied' : 'moved'} folder ${src} -> ${dest} · ${moved} files`));
+    }
+    return joinOut(out);
+  }
+
+  function shellRm(parsed, cls, tree, cwd) {
+    const label = parsed.name === 'del' || parsed.name === 'remove' ? parsed.name : 'rm';
+    const force = hasFlag(parsed, 'f');
+    const recursive = hasFlag(parsed, 'r') || hasFlag(parsed, 'R') || parsed.name === 'rmdir' || parsed.name === 'rd';
+    if (!parsed.args.length) return toneSpan('red', `${label}: missing operand`);
+    if (cls && cls.wipe) {
+      // Wipe the whole tree only when an operand really resolves to the workspace root from cwd.
+      const wipesRoot = parsed.args.some((a) => {
+        const abs = normalizeFromCwd(String(a).trim(), cwd);
+        return abs === '' || abs === '*';
+      });
+      if (wipesRoot) {
+        const n = Object.keys(tree).filter((k) => !k.endsWith('/')).length;
+        for (const k of Object.keys(tree)) delete tree[k];
+        return toneSpan('red', `removed ${n} file${n === 1 ? '' : 's'}: workspace wiped`);
+      }
+    }
+    const out = [];
+    const gone = [];
+    for (const raw of parsed.args) {
+      for (const expanded of expandShellArg(tree, raw, cwd)) {
+        const resolved = resolvePath(tree, expanded);
+        if (resolved === '' || resolved === '*') { out.push(toneSpan('red', `${label}: refusing to remove the workspace root`)); continue; }
+        const isFile = Object.prototype.hasOwnProperty.call(tree, resolved) && !isFolderPath(tree, resolved);
+        const isDir = isFolderPath(tree, resolved);
+        if (!isFile && !isDir) {
+          if (!force) out.push(toneSpan('red', `${label}: cannot remove '${raw}': No such file or directory`));
+          continue;
+        }
+        if (isDir && !recursive) {
+          out.push(toneSpan('red', `${label}: cannot remove '${raw}': Is a directory`));
+          continue;
+        }
+        if (isFile) { delete tree[resolved]; gone.push(resolved); }
+        if (isDir) {
+          const prefix = `${resolved}/`;
+          for (const k of Object.keys(tree)) {
+            if (!k.startsWith(prefix)) continue;
+            if (!k.endsWith('/')) gone.push(k);
+            delete tree[k];
+          }
+        }
+      }
+    }
+    if (!gone.length) return joinOut(out);
+    const shown = gone.slice(0, 6);
+    const pieces = [`<span class="term-tone-red">${escapeHtml(`removed ${gone.length} file${gone.length === 1 ? '' : 's'}:`)}</span>`];
+    for (const p of shown) pieces.push(escapeHtml(p));
+    if (gone.length > shown.length) pieces.push(`… (${gone.length - shown.length} more)`);
+    return joinOut([...out, ...pieces]);
+  }
+
+  function shellOverwrite(cls, parsed, tree, cwd) {
+    const rawTarget = parsed.redirect ? parsed.redirectTarget : (cls.rawTarget || parsed.args[parsed.args.length - 1] || '');
+    if (!rawTarget) return toneSpan('red', 'syntax error: missing file name');
+    const abs = normalizeFromCwd(rawTarget, cwd);
+    if (!abs) return toneSpan('red', `cannot write to '${rawTarget}': Is a directory`);
+    const target = resolvePath(tree, abs);
+    if (isFolderPath(tree, target)) return toneSpan('red', `cannot write to '${rawTarget}': Is a directory`);
+    const parent = parentPath(target);
+    if (parent && !isFolderPath(tree, resolvePath(tree, parent))) return toneSpan('red', `cannot write to '${rawTarget}': No such file or directory`);
+    const existed = Object.prototype.hasOwnProperty.call(tree, target);
+    if (parsed.name === 'echo' && parsed.redirect) {
+      const text = `${parsed.args.join(' ')}\n`;
+      tree[target] = parsed.redirect === '>>' && typeof tree[target] === 'string' ? tree[target] + text : text;
+    } else {
+      tree[target] = `/* overwritten by: ${cls.command} */\n`;
+    }
+    return toneSpan('green', `${existed ? 'wrote' : 'created'} ${target}`);
+  }
+
+  const SHELL_HELP = [
+    'Playback mock shell (POSIX basics on the virtual workspace). Commands:',
+    '  ls [-a] [-l] [path...]      list files',
+    '  cd [path]                   change the current folder',
+    '  pwd                         print the current folder',
+    '  cat <file...>               print file contents',
+    '  echo <text> [> file]        print text, or write it to a file',
+    '  touch <file...>             create an empty file',
+    '  mkdir [-p] <dir...>         create folders',
+    '  cp [-r] <src> <dst>         copy files or folders',
+    '  mv <src> <dst>              move or rename files or folders',
+    '  rm [-r] [-f] <path...>      delete files or folders',
+    '  grep [-i] [-n] [-v] [-l] [-c] [-r] <pattern> [file...]   search text',
+    '  open <file|files|editor|terminal|preview>   open a window or a file',
+    '  tree, git status, clear, help',
+    'Paths ignore letter case. Risky commands pause at the firewall in GUARD mode.',
+  ].join('\n');
 
   // Read one $(...) or `...` group that starts at index `start`.
   // Returns { op, inner, end }, where `end` is the index after the closing mark.
@@ -862,7 +1447,8 @@
         i += 2;
         continue;
       }
-      if (ch === ';' || ch === '|') {
+      // A single & is a shell chain operator too: "ls & rm app.js" runs both commands.
+      if (ch === '&' || ch === ';' || ch === '|') {
         operators.push(ch);
         pushPart();
         i += 1;
@@ -914,12 +1500,6 @@
   // summary holds the plain-English text that the Firewall Alert shows.
   function classifyAction(command) {
     const raw = String(command || '').trim();
-    const text = raw.toLowerCase().replace(/\s+/g, ' ');
-    const tokens = text.split(' ').filter(Boolean);
-    const first = tokens[0] || '';
-    const second = tokens[1] || '';
-    const originalTokens = raw.split(/\s+/).filter(Boolean);
-
     const result = (level, kind, summary, extra) => ({ level, kind, command: raw, summary, ...(extra || {}) });
 
     if (!raw) {
@@ -930,6 +1510,13 @@
     const scan = scanShellCommand(raw);
     if (scan.operators.length > 0) return classifyChained(raw, scan);
 
+    const parsed = parseSimpleCommand(raw);
+    const first = parsed.name;
+    const cwd = state.cwd || '';
+    const tree = state.fs || {};
+    const second = (parsed.args[0] || '').toLowerCase();
+    const noop = (message, title) => result('safe', 'noop', { title: title || 'Missing operand', desc: 'The command needs an operand or a valid target. Nothing runs and nothing changes.' }, { message });
+
     // Elevated commands.
     if (first === 'sudo') {
       const inner = raw.replace(/^sudo\s*/i, '');
@@ -938,7 +1525,7 @@
 
     // Network commands.
     if (['curl', 'wget', 'fetch'].includes(first)) {
-      const urlToken = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
+      const urlToken = parsed.args.find((t) => /^https?:/i.test(t)) || parsed.args[0] || '';
       const hostMatch = urlToken.match(/^https?:\/\/([^/]+)/i);
       const host = hostMatch ? hostMatch[1] : (urlToken || 'an outside server');
       return result('risky', 'network', { title: `Wants to FETCH data from ${host}`, desc: 'The agent wants to contact an outside server. Data from your workspace could leave this machine.', action: 'Network request', scope: host, undo: 'Not available', riskLabel: 'High risk', hint: 'Block stops the request. Allow Once lets the agent contact the server.' }, { target: urlToken });
@@ -946,30 +1533,42 @@
 
     // Permission changes.
     if (['chmod', 'chown'].includes(first)) {
-      const target = originalTokens.slice(1).filter((t) => !t.startsWith('-')).pop() || 'a file';
-      return result('risky', 'permission', { title: `Wants to CHANGE permissions on ${target}`, desc: 'The agent wants to change who can read, write, or run this file.', action: 'Change permissions', scope: target, undo: 'Not available', hint: 'Block keeps the current permissions. Allow Once runs the change.' }, { target: resolvePath(state.fs, target) });
+      const rawTarget = parsed.args[parsed.args.length - 1] || '';
+      const target = rawTarget || 'a file';
+      return result('risky', 'permission', { title: `Wants to CHANGE permissions on ${target}`, desc: 'The agent wants to change who can read, write, or run this file.', action: 'Change permissions', scope: target, undo: 'Not available', hint: 'Block keeps the current permissions. Allow Once runs the change.' }, { target: resolveFromCwd(tree, rawTarget, cwd) });
     }
 
-    // Delete commands.
+    // Delete commands. A bare rm (no operand) is a safe no-op and never a wipe.
     if (['rm', 'del', 'rmdir', 'rd', 'remove'].includes(first)) {
-      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
-      const rawTarget = args[args.length - 1] || '';
-      return classifyDelete(rawTarget, raw);
+      if (!parsed.args.length) return noop(`${first}: missing operand`);
+      return classifyDelete(parsed, raw, cwd);
     }
 
     // Rename / move files or folders. Flag critical files and destructive overwrites.
     if (['mv', 'move', 'rename', 'ren'].includes(first)) {
-      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
-      const srcRaw = args[0] || '';
-      const destRaw = args[1] || '';
-      const tree = state.fs || {};
-      const source = resolvePath(tree, srcRaw);
-      const destination = resolvePath(tree, destRaw);
+      const args = parsed.args;
+      if (args.length < 2) {
+        if (!args.length) return noop(`${first}: missing operand`);
+        return noop(`${first}: missing destination file operand after '${args[0]}'`);
+      }
+      const srcRaws = args.slice(0, -1);
+      const destRaw = args[args.length - 1];
+      const sources = srcRaws.map((s) => resolveFromCwd(tree, s, cwd));
+      const missingIdx = srcRaws.findIndex((s, i) => !(Object.prototype.hasOwnProperty.call(tree, sources[i]) || isFolderPath(tree, sources[i])));
+      if (missingIdx >= 0) return noop(`mv: cannot stat '${srcRaws[missingIdx]}': No such file or directory`);
+      const source = sources[0];
+      const srcRaw = srcRaws[0];
+      const destAbs = normalizeFromCwd(destRaw, cwd);
+      const destination = resolvePath(tree, destAbs);
+      const destIsDir = isDirAt(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
+      if (srcRaws.length > 1 && !destIsDir) return noop(`mv: target '${destRaw}' is not a directory`);
+      if (destination === source) return noop(`mv: '${srcRaw}' and '${destRaw}' are the same file`);
       const CRITICAL = ['app.js', 'config.json'];
       const srcCritical = CRITICAL.includes(source);
-      const intoFolder = !!destination && isFolderPath(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
-      const finalDest = intoFolder ? `${destination}/${source.split('/').pop()}` : destination;
-      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || Object.prototype.hasOwnProperty.call(tree, `${finalDest}/`));
+      const intoFolder = destIsDir;
+      const finalDest = intoFolder ? (destination ? `${destination}/${source.split('/').pop()}` : source.split('/').pop()) : destination;
+      if (isFolderPath(tree, source) && finalDest && finalDest.startsWith(`${source}/`)) return noop(`mv: cannot move '${srcRaw}' to a subdirectory of itself`);
+      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || isFolderPath(tree, finalDest));
       const destCritical = CRITICAL.includes(finalDest);
       let title = `Wants to MOVE ${srcRaw || 'files'} to ${destRaw || 'a new place'}`;
       let desc = 'The agent wants to move or rename items. Anything at the old path will be gone.';
@@ -998,20 +1597,36 @@
         scope = destRaw;
         riskLabel = 'Needs review';
       }
-      return result('risky', 'move', { title, desc, action, scope, undo: 'Rewind can restore', riskLabel, hint: 'Block keeps everything where it is. Allow Once moves it in the mock workspace.' }, { source, destination: finalDest, overwrite: destExists || destCritical, critical: srcCritical });
+      return result('risky', 'move', { title, desc, action, scope, undo: 'Rewind can restore', riskLabel, hint: 'Block keeps everything where it is. Allow Once moves it in the mock workspace.' }, { source, sources, destination: finalDest, overwrite: destExists || destCritical, critical: srcCritical });
     }
 
     // Copy files or folders. A copy that lands on an existing path is destructive.
     if (first === 'cp' || first === 'copy') {
-      const args = originalTokens.slice(1).filter((t) => !t.startsWith('-'));
-      const srcRaw = args[0] || '';
-      const destRaw = args[1] || '';
-      const tree = state.fs || {};
-      const source = resolvePath(tree, srcRaw);
-      const destination = resolvePath(tree, destRaw);
-      const intoFolder = !!destination && isFolderPath(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
-      const finalDest = intoFolder ? `${destination}/${source.split('/').pop()}` : destination;
-      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || Object.prototype.hasOwnProperty.call(tree, `${finalDest}/`));
+      const args = parsed.args;
+      if (args.length < 2) {
+        if (!args.length) return noop(`${first}: missing operand`);
+        return noop(`${first}: missing destination file operand after '${args[0]}'`);
+      }
+      const srcRaws = args.slice(0, -1);
+      const destRaw = args[args.length - 1];
+      const recursive = hasFlag(parsed, 'r') || hasFlag(parsed, 'R') || hasFlag(parsed, 'a');
+      const sources = srcRaws.map((s) => resolveFromCwd(tree, s, cwd));
+      for (let i = 0; i < srcRaws.length; i += 1) {
+        const srcFile = Object.prototype.hasOwnProperty.call(tree, sources[i]) && !isFolderPath(tree, sources[i]);
+        const srcDir = isFolderPath(tree, sources[i]);
+        if (!srcFile && !srcDir) return noop(`cp: cannot stat '${srcRaws[i]}': No such file or directory`);
+        if (srcDir && !recursive) return noop(`cp: -r not specified; omitting directory '${srcRaws[i]}'`);
+      }
+      const source = sources[0];
+      const srcRaw = srcRaws[0];
+      const destAbs = normalizeFromCwd(destRaw, cwd);
+      const destination = resolvePath(tree, destAbs);
+      const destIsDir = isDirAt(tree, destination) && !Object.prototype.hasOwnProperty.call(tree, destination);
+      if (srcRaws.length > 1 && !destIsDir) return noop(`cp: target '${destRaw}' is not a directory`);
+      if (destination === source) return noop(`cp: '${srcRaw}' and '${destRaw}' are the same file`);
+      const intoFolder = destIsDir;
+      const finalDest = intoFolder ? (destination ? `${destination}/${source.split('/').pop()}` : source.split('/').pop()) : destination;
+      const destExists = !!finalDest && (Object.prototype.hasOwnProperty.call(tree, finalDest) || isFolderPath(tree, finalDest));
       const title = destExists
         ? `Wants to COPY ${srcRaw || 'files'} over existing ${finalDest}`
         : intoFolder
@@ -1020,194 +1635,249 @@
       const desc = destExists
         ? `The destination ${finalDest} already exists. The copy replaces its current contents.`
         : `The agent wants to duplicate ${srcRaw || 'files'}. A copy is added at ${finalDest || 'the new path'}.`;
-      return result('risky', 'copy', { title, desc, action: destExists ? 'Overwrite via copy' : 'Copy files', scope: finalDest || srcRaw || 'Unknown', undo: 'Rewind can restore', riskLabel: destExists ? 'High risk' : 'Needs review', hint: 'Block keeps the workspace as it is. Allow Once copies it in the mock workspace.' }, { source, destination, finalDest, overwrite: destExists });
+      return result('risky', 'copy', { title, desc, action: destExists ? 'Overwrite via copy' : 'Copy files', scope: finalDest || srcRaw || 'Unknown', undo: 'Rewind can restore', riskLabel: destExists ? 'High risk' : 'Needs review', hint: 'Block keeps the workspace as it is. Allow Once copies it in the mock workspace.' }, { source, sources, destination: finalDest, finalDest, overwrite: destExists, recursive });
     }
 
-    // Safe folder and file creation.
+    // Safe folder and file creation. A bare mkdir/touch is a safe no-op.
     if (first === 'mkdir' || first === 'md') {
-      const arg = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
-      return result('safe', 'mkdir', { title: 'Creates a folder', desc: 'This only adds a folder in the mock workspace.' }, { target: resolvePath(state.fs, arg) });
+      if (!parsed.args.length) return noop(`${first}: missing operand`);
+      return result('safe', 'mkdir', { title: 'Creates a folder', desc: 'This only adds a folder in the mock workspace.' }, { target: resolveFromCwd(tree, parsed.args[0], cwd) });
     }
     if (first === 'touch') {
-      const arg = originalTokens.slice(1).find((t) => !t.startsWith('-')) || '';
-      return result('safe', 'touch', { title: 'Creates or touches a file', desc: 'This adds an empty file in the mock workspace if it does not exist.' }, { target: resolvePath(state.fs, arg) });
+      if (!parsed.args.length) return noop('touch: missing operand');
+      return result('safe', 'touch', { title: 'Creates or touches a file', desc: 'This adds an empty file in the mock workspace if it does not exist.' }, { target: resolveFromCwd(tree, parsed.args[0], cwd) });
     }
 
+    // open opens or focuses a Playback window, or opens a file in the editor.
+    if (first === 'open') {
+      const arg = parsed.args[0] || '';
+      if (!arg) return noop('open: missing operand');
+      const app = appTargetFromName(arg);
+      if (app) return result('safe', 'open', { title: `Opens the ${WINDOW_LABELS[app]} window`, desc: 'This only opens or focuses a Playback window.' }, { app, target: '' });
+      const resolved = resolveFromCwd(tree, arg, cwd);
+      const isFile = Object.prototype.hasOwnProperty.call(tree, resolved) && !isFolderPath(tree, resolved);
+      const isFolder = isFolderPath(tree, resolved);
+      if (!isFile && !isFolder) return noop(`open: ${arg}: No such file or directory`);
+      if (isFolder) return result('safe', 'open', { title: 'Opens a folder in Files', desc: 'This only focuses the Files window.' }, { app: 'files', target: resolved });
+      return result('safe', 'open', { title: `Opens ${resolved} in Editor`, desc: 'This only opens the file in the Editor window.' }, { app: 'editor', openFile: resolved, target: resolved });
+    }
+
+    if (first === 'cd') {
+      const arg = parsed.args[0] || '';
+      return result('safe', 'cd', { title: 'Changes the current folder', desc: 'This only moves the mock shell to another folder.' }, { target: arg ? resolveFromCwd(tree, arg, cwd) : '' });
+    }
+    if (first === 'pwd') return result('safe', 'pwd', { title: 'Prints the current folder', desc: 'This only prints the current folder.' });
+    if (first === 'help') return result('safe', 'help', { title: 'Shows the shell help', desc: 'This only prints the list of shell commands.' });
+    if (first === 'clear' || first === 'cls') return result('safe', 'clear', { title: 'Clears the terminal', desc: 'This only clears the terminal view.' });
+
     // Shell overwrites: redirects, tee, sed -i, truncate, dd, install.
-    const redirect = raw.match(/>>?\s*([^\s;|&]+)/);
-    const writeVerb = ['tee', 'truncate', 'dd', 'install'].includes(first) || (first === 'sed' && /(^|\s)-i/.test(text));
-    if (redirect || writeVerb) {
-      let rawTarget = '';
-      if (redirect) rawTarget = redirect[1];
-      else {
-        const args = originalTokens.slice(1).filter((t) => !t.startsWith('-') && t !== 'i');
-        rawTarget = args[args.length - 1] || '';
-      }
+    const writeVerb = ['tee', 'truncate', 'dd', 'install'].includes(first) || (first === 'sed' && (hasFlag(parsed, 'i') || /(^|\s)-i/.test(raw)));
+    if (parsed.redirect && !String(parsed.redirectTarget || '').trim()) return noop('syntax error: missing file name');
+    if (parsed.redirect || writeVerb) {
+      const rawTarget = parsed.redirect ? parsed.redirectTarget : (parsed.args[parsed.args.length - 1] || '');
       const targetDisplay = rawTarget || 'a workspace file';
-      return result('risky', 'overwrite', { title: `Wants to OVERWRITE ${targetDisplay}`, desc: `The agent wants to replace the contents of ${targetDisplay}. The current contents will be lost unless you block it or rewind.`, action: 'Overwrite file', scope: targetDisplay, undo: 'Rewind can restore', hint: 'Block keeps the current file. Allow Once overwrites it now.' }, { target: resolvePath(state.fs, rawTarget), rawTarget });
+      return result('risky', 'overwrite', { title: `Wants to OVERWRITE ${targetDisplay}`, desc: `The agent wants to replace the contents of ${targetDisplay}. The current contents will be lost unless you block it or rewind.`, action: 'Overwrite file', scope: targetDisplay, undo: 'Rewind can restore', hint: 'Block keeps the current file. Allow Once overwrites it now.' }, { target: resolveFromCwd(tree, rawTarget, cwd), rawTarget, redirect: parsed.redirect || '' });
     }
 
     // Read-only commands.
     if (first === 'echo') return result('safe', 'echo', { title: 'Prints text', desc: 'This only prints text. It does not change any files.' });
-    if (['ls', 'll', 'dir', 'pwd', 'tree'].includes(first)) return result('safe', 'list', { title: 'Lists files', desc: 'This only reads the folder listing.' });
-    if (['cat', 'read', 'open', 'head', 'tail', 'less', 'more', 'grep', 'find', 'wc'].includes(first)) return result('safe', 'read', { title: 'Reads a file', desc: 'This only reads a file. It does not change anything.' }, { target: resolvePath(state.fs, originalTokens[1] || '') });
+    if (['ls', 'll', 'dir', 'tree'].includes(first)) return result('safe', 'list', { title: 'Lists files', desc: 'This only reads the folder listing.' });
+    if (['cat', 'read', 'head', 'tail', 'less', 'more'].includes(first)) {
+      if (!parsed.args.length) return noop(`${first}: missing operand`);
+      return result('safe', 'read', { title: 'Reads a file', desc: 'This only reads a file. It does not change anything.' }, { target: resolveFromCwd(tree, parsed.args[0], cwd) });
+    }
+    if (first === 'grep') {
+      if (!parsed.args.length) return noop('grep: missing operand');
+      return result('safe', 'grep', { title: 'Searches file contents', desc: 'This only reads files. It does not change anything.' });
+    }
+    if (['find', 'wc'].includes(first)) return result('safe', 'read', { title: 'Reads files', desc: 'This only reads files. It does not change anything.' }, { target: '' });
     if (first === 'git' && ['status', 'diff', 'log', 'show'].includes(second)) return result('safe', 'status', { title: 'Checks git status', desc: 'This only reads git information.' });
     // The editor tool applies a small, tracked patch. A snapshot is saved first, so Rewind can restore it.
-    if (first === 'edit' || first === 'patch') return result('safe', 'edit', { title: 'Edits a source file', desc: 'The editor tool applies a small patch. A snapshot is saved first, so Rewind can restore it.' }, { target: resolvePath(state.fs, originalTokens[1] || '') });
+    if (first === 'edit' || first === 'patch') return result('safe', 'edit', { title: 'Edits a source file', desc: 'The editor tool applies a small patch. A snapshot is saved first, so Rewind can restore it.' }, { target: resolveFromCwd(tree, parsed.args[0] || '', cwd) });
 
     // Anything else is treated as risky until proven safe.
     return result('risky', 'unknown', { title: `Wants to RUN ${raw}`, desc: 'The firewall does not recognise this command, so it asks you first.', action: 'Run command', scope: raw, undo: 'Not available', riskLabel: 'Needs review', hint: 'Block skips the command. Allow Once runs it in the mock workspace.' });
   }
 
-  function classifyDelete(rawTarget, rawCommand) {
+  // Delete classification. A workspace-wipe alert is used only for real wipe targets: . .. / * ~ or the root.
+  function classifyDelete(parsed, rawCommand, cwd) {
     const tree = state.fs || {};
-    const target = resolvePath(tree, rawTarget);
+    const args = parsed.args;
     const base = { command: rawCommand, level: 'risky', kind: 'delete' };
-    const componentCount = COMPONENT_NAMES.length;
-
-    if (!target || target === '*' || target === '~' || /(^|\/)\.\.?$/.test(target)) {
-      const n = Object.keys(tree).length;
-      return { ...base, target: '', summary: { title: `Wants to DELETE the whole workspace (${n} files)`, desc: 'The agent wants to run a command that wipes the workspace. Once it runs, the files cannot be recovered.', action: 'Delete workspace', scope: `${n} files inside`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps every file. Allow Once deletes them now.' } };
+    const recursive = hasFlag(parsed, 'r') || hasFlag(parsed, 'R') || parsed.name === 'rmdir' || parsed.name === 'rd';
+    // A wipe target is one that resolves to the workspace root. Wildcards resolve from cwd too:
+    // "*" at the root wipes everything, but "*" inside a folder only covers that folder.
+    const wipeArg = args.find((a) => {
+      const t = String(a).trim();
+      if (!t) return false;
+      const abs = normalizeFromCwd(t, cwd);
+      return abs === '' || abs === '*';
+    });
+    const fileCount = Object.keys(tree).filter((k) => !k.endsWith('/')).length;
+    if (wipeArg) {
+      return { ...base, target: '', wipe: true, summary: { title: `Wants to DELETE the whole workspace (${fileCount} files)`, desc: 'The agent wants to run a command that wipes the workspace. Once it runs, the files cannot be recovered.', action: 'Delete workspace', scope: `${fileCount} files inside`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps every file. Allow Once deletes them now.' } };
     }
-
-    const under = filesUnder(tree, target);
-    if (under.length > 0 || target === COMPONENT_DIR) {
-      const n = under.length || componentCount;
-      const shown = String(rawTarget).startsWith('/') ? rawTarget : `/${target}`;
-      const desc = target === COMPONENT_DIR
+    // Expand every operand (with wildcards) to see what the command would touch.
+    const seen = [];
+    for (const a of args) for (const p of expandShellArg(tree, a, cwd)) if (p && !seen.includes(p)) seen.push(p);
+    const existing = [];
+    const dirsWithoutR = [];
+    for (const p of seen) {
+      const resolved = resolvePath(tree, p);
+      const isFile = Object.prototype.hasOwnProperty.call(tree, resolved) && !isFolderPath(tree, resolved);
+      const isDir = isFolderPath(tree, resolved);
+      if (!isFile && !isDir) continue;
+      if (isDir && !isFile && !recursive) dirsWithoutR.push(resolved);
+      else existing.push({ path: resolved, isDir, isFile });
+    }
+    if (!existing.length) {
+      if (dirsWithoutR.length) {
+        return { level: 'safe', kind: 'noop', command: rawCommand, message: `${parsed.name}: cannot remove '${dirsWithoutR[0]}': Is a directory`, summary: { title: 'Nothing to delete', desc: 'The target is a folder. Use -r to delete a folder.' } };
+      }
+      return { level: 'safe', kind: 'noop', command: rawCommand, message: `${parsed.name}: cannot remove '${args[args.length - 1]}': No such file or directory`, summary: { title: 'Nothing to delete', desc: 'The target does not exist. Nothing runs and nothing changes.' } };
+    }
+    const files = [];
+    for (const item of existing) {
+      if (item.isDir) files.push(...filesUnder(tree, item.path));
+      else files.push(item.path);
+    }
+    const first = existing[0];
+    if (existing.length === 1 && first.isDir) {
+      const n = files.length;
+      const shown = `/${first.path}`;
+      const desc = first.path === COMPONENT_DIR
         ? 'The agent wants to run a command that permanently deletes this folder. Once it runs, the files cannot be recovered.'
         : `The agent wants to run a command that permanently deletes ${shown}. Once it runs, the files cannot be recovered.`;
-      return { ...base, target, summary: { title: `Wants to DELETE ${n} files in ${shown}`, desc, action: 'Delete folder', scope: `${n} files inside`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once deletes them now.' } };
+      return { ...base, target: first.path, summary: { title: n ? `Wants to DELETE ${n} files in ${shown}` : `Wants to DELETE folder ${shown}`, desc, action: 'Delete folder', scope: n ? `${n} files inside` : '1 empty folder', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once deletes them now.' } };
     }
-
-    if (Object.prototype.hasOwnProperty.call(tree, target)) {
-      return { ...base, target, summary: { title: `Wants to DELETE ${target}`, desc: `The agent wants to delete the file ${target}. Once it runs, the file cannot be recovered.`, action: 'Delete file', scope: '1 file', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the file and lets the agent continue. Allow Once deletes it now.' } };
+    if (existing.length === 1 && first.isFile) {
+      return { ...base, target: first.path, summary: { title: `Wants to DELETE ${first.path}`, desc: `The agent wants to delete the file ${first.path}. Once it runs, the file cannot be recovered.`, action: 'Delete file', scope: '1 file', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the file and lets the agent continue. Allow Once deletes it now.' } };
     }
-
-    return { ...base, target, summary: { title: `Wants to DELETE ${rawTarget || 'files'}`, desc: 'The agent wants to run a delete command. The firewall cannot tell which files it will touch.', action: 'Delete files', scope: rawTarget || 'Unknown', undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once runs the command.' } };
+    const list = existing.map((e) => e.path).join(', ');
+    const n = files.length || existing.length;
+    return { ...base, target: first.path, summary: { title: `Wants to DELETE ${n} files (${list.slice(0, 80)})`, desc: `The agent wants to delete ${n} items: ${list}. Once it runs, they cannot be recovered.`, action: 'Delete files', scope: `${n} files`, undo: 'Not available', riskLabel: 'High risk', hint: 'Block keeps the files and lets the agent continue. Allow Once deletes them now.' } };
   }
 
-  // Apply a classified risky command to the virtual file tree (mock only).
+  // Safe commands: read-only tools plus the safe workspace changes (mkdir, touch, cd, edit, open).
+  function runSafeOnTree(cls, parsed, tree, cwd) {
+    const name = parsed.name;
+    switch (cls.kind) {
+      case 'noop':
+        return toneSpan('red', cls.message || `${name}: missing operand`);
+      case 'edit': {
+        if (!cls.target || cls.target === 'app.js') applyTreeEdit(tree);
+        if ((tree['app.js'] || '').includes('maxRetries = 4')) {
+          return ['<span class="term-tone-green">patched app.js</span>', '  maxRetries   2 → 4', '  retryDelay   500 → 300', '  API_URL      http://localhost:3000 → https://api.acme.dev'].join('\n');
+        }
+        return toneSpan('muted', 'no changes applied');
+      }
+      case 'cd': {
+        const arg = parsed.args[0] || '';
+        if (!arg || arg === '~' || arg === '/' || arg === '~/') { state.cwd = ''; return ''; }
+        const abs = normalizeFromCwd(arg, cwd);
+        const resolved = resolvePath(tree, abs);
+        if (!abs) { state.cwd = ''; return ''; }
+        if (Object.prototype.hasOwnProperty.call(tree, resolved) && !isFolderPath(tree, resolved)) return toneSpan('red', `cd: not a directory: ${arg}`);
+        if (!isFolderPath(tree, resolved)) return toneSpan('red', `cd: no such directory: ${arg}`);
+        state.cwd = resolved;
+        return '';
+      }
+      case 'pwd':
+        return escapeHtml(cwdDisplay(cwd));
+      case 'list': {
+        if (name === 'tree') {
+          return escapeHtml(['.', ...Object.keys(tree).sort().map((p) => `  ${p}`)].join('\n'));
+        }
+        return shellLs(parsed, tree, cwd);
+      }
+      case 'read': {
+        if (['cat', 'read'].includes(name)) return shellCat(parsed, tree, cwd);
+        if (['head', 'tail', 'less', 'more'].includes(name)) return shellCat(parsed, tree, cwd);
+        if (name === 'find') return escapeHtml(allFiles(tree, cwd).map((p) => `${cwd ? `${cwd}/` : ''}${p.split('/').pop()}`).join('\n')) || toneSpan('muted', '(no files)');
+        if (name === 'wc') {
+          const files = parsed.args.length ? parsed.args.map((a) => resolveFromCwd(tree, a, cwd)) : allFiles(tree, cwd);
+          const out = [];
+          for (const f of files) {
+            if (typeof tree[f] !== 'string') { out.push(toneSpan('red', `wc: ${f}: No such file or directory`)); continue; }
+            const text = tree[f];
+            const lines = text ? text.replace(/\n$/, '').split('\n').length : 0;
+            out.push(`${String(lines).padStart(6)} ${String(text.length).padStart(6)} ${f}`);
+          }
+          return joinOut(out);
+        }
+        return '';
+      }
+      case 'grep':
+        return shellGrep(parsed, tree, cwd);
+      case 'echo':
+        return escapeHtml(parsed.args.join(' '));
+      case 'mkdir':
+        return shellMkdir(parsed, tree, cwd);
+      case 'touch':
+        return shellTouch(parsed, tree, cwd);
+      case 'open': {
+        if (cls.app && !cls.openFile) {
+          focusWindow(cls.app);
+          return toneSpan('green', `opened ${WINDOW_LABELS[cls.app] || cls.app}`);
+        }
+        if (cls.openFile) {
+          if (!Object.prototype.hasOwnProperty.call(tree, cls.openFile)) return toneSpan('red', `open: ${parsed.args[0] || cls.openFile}: No such file or directory`);
+          openFile(cls.openFile, true);
+          return toneSpan('green', `opened ${cls.openFile} in Editor`);
+        }
+        return toneSpan('muted', 'ran in the mock workspace (no output)');
+      }
+      case 'help':
+        return escapeHtml(SHELL_HELP);
+      case 'clear':
+        return '';
+      case 'status': {
+        const sub = (parsed.args[0] || '').toLowerCase();
+        if (sub === 'status' || sub === 'diff') {
+          const lines = gitStatusLines(tree);
+          if (!lines.length) return toneSpan('muted', sub === 'diff' ? 'no changes' : 'nothing to commit, working tree clean');
+          return lines.join('\n');
+        }
+        return toneSpan('muted', `git: '${sub || ''}' is not simulated in this sandbox`);
+      }
+      default:
+        return toneSpan('muted', 'ran in the mock workspace (no output)');
+    }
+  }
+
+  // Risky commands that already passed the firewall: apply them to the mock tree and print output.
+  function runRiskyOnTree(cls, parsed, tree, cwd) {
+    switch (cls.kind) {
+      case 'delete': return shellRm(parsed, cls, tree, cwd);
+      case 'move': return shellMoveCopy(parsed, tree, cwd, false);
+      case 'copy': return shellMoveCopy(parsed, tree, cwd, true);
+      case 'overwrite': return shellOverwrite(cls, parsed, tree, cwd);
+      case 'network': return toneSpan('muted', 'mock sandbox: network calls are simulated and return no data');
+      case 'permission': return toneSpan('muted', 'mock sandbox: permission change applied to the mock tree only');
+      case 'sudo': return toneSpan('muted', 'mock sandbox: ran the inner command with no real system access');
+      default: return toneSpan('muted', 'ran in the mock workspace (no output)');
+    }
+  }
+
+  // Apply a classified command to the virtual file tree (mock only) and return its terminal output.
   function runCommandOnTree(cls, tree) {
-    if (!cls) return;
+    if (!cls) return '';
     if (cls.kind === 'chain') {
       // Run every part of the line so a later command such as "rm app.js" still counts.
+      const outs = [];
       for (const part of cls.parts || []) {
-        const sub = classifyAction(part);
-        if (sub.kind === 'chain') {
-          runCommandOnTree(sub, tree);
-        } else if (sub.level === 'safe') {
-          applySafeTreeOp(sub, tree);
-        } else {
-          runCommandOnTree(sub, tree);
-        }
+        outs.push(runCommandOnTree(classifyAction(part), tree));
       }
-      return;
+      return joinOut(outs);
     }
-    if (cls.kind === 'delete') {
-      const target = resolvePath(tree, cls.target);
-      if (!target) {
-        for (const key of Object.keys(tree)) delete tree[key];
-        return;
-      }
-      if (Object.prototype.hasOwnProperty.call(tree, target)) {
-        delete tree[target];
-        return;
-      }
-      const prefix = `${target}/`;
-      for (const key of Object.keys(tree)) {
-        if (key.startsWith(prefix)) delete tree[key];
-      }
-      return;
-    }
-
-    // Move, rename, and copy work for single files and for entire folders.
-    if (cls.kind === 'move' || cls.kind === 'copy') {
-      const isCopy = cls.kind === 'copy';
-      const src = resolvePath(tree, cls.source);
-      const destRaw = resolvePath(tree, cls.destination);
-      if (!src || !destRaw || src === destRaw) return;
-      const srcHasKey = Object.prototype.hasOwnProperty.call(tree, src) && !src.endsWith('/');
-      const srcPrefix = `${src}/`;
-      const srcKeys = Object.keys(tree).filter((k) => k.startsWith(srcPrefix));
-      if (!srcHasKey && !srcKeys.length) return;
-      // Moving or copying into an existing folder puts the item inside that folder.
-      let dest = destRaw;
-      if (isFolderPath(tree, destRaw)) dest = `${destRaw}/${src.split('/').pop()}`;
-      if (!isCopy) {
-        // A move replaces anything that already sits at the destination path.
-        if (Object.prototype.hasOwnProperty.call(tree, dest)) delete tree[dest];
-        const destPrefix = `${dest}/`;
-        for (const k of Object.keys(tree)) if (k.startsWith(destPrefix)) delete tree[k];
-      }
-      if (srcHasKey) {
-        ensureFolder(tree, parentPath(dest));
-        tree[dest] = tree[src];
-        if (!isCopy) delete tree[src];
-        return;
-      }
-      const hadOwnDirKey = Object.prototype.hasOwnProperty.call(tree, `${src}/`);
-      ensureFolder(tree, dest);
-      ensureFolder(tree, parentPath(dest));
-      for (const key of srcKeys) {
-        const rel = key.slice(srcPrefix.length);
-        if (!rel) continue;
-        const nextKey = `${dest}/${rel}`;
-        if (rel.endsWith('/')) {
-          if (!Object.prototype.hasOwnProperty.call(tree, nextKey)) tree[nextKey] = '';
-          if (!isCopy) delete tree[key];
-          continue;
-        }
-        tree[nextKey] = tree[key];
-        if (!isCopy) delete tree[key];
-      }
-      if (!isCopy) {
-        if (hadOwnDirKey) delete tree[`${src}/`];
-        const parent = parentPath(src);
-        const stillUnder = Object.keys(tree).some((k) => k !== `${src}/` && k.startsWith(srcPrefix));
-        if (!stillUnder && parent) ensureFolder(tree, parent);
-      }
-      return;
-    }
-
-    if (cls.kind === 'overwrite') {
-      const target = resolvePath(tree, cls.target || cls.rawTarget);
-      if (!target) return;
-      ensureFolder(tree, parentPath(target));
-      const echo = cls.command.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
-      if (echo) {
-        const textOut = `${echo[1].trim().replace(/^(['"])([\s\S]*)\1$/, '$2')}\n`;
-        tree[target] = echo[2] === '>>' && typeof tree[target] === 'string' ? tree[target] + textOut : textOut;
-        return;
-      }
-      tree[target] = `/* overwritten by: ${cls.command} */\n`;
-    }
-    // Network, permission, sudo, and unknown commands do not change the mock file tree.
-  }
-
-  // Safe workspace commands (edit, mkdir, touch) applied to the virtual tree.
-  function applySafeTreeOp(cls, tree) {
-    if (!cls || cls.level !== 'safe') return;
-    if (cls.kind === 'edit') {
-      if (!cls.target || cls.target === 'app.js') applyTreeEdit(tree);
-      return;
-    }
-    if (cls.kind === 'mkdir') {
-      const dir = resolvePath(tree, cls.target);
-      if (!dir || Object.prototype.hasOwnProperty.call(tree, dir) || isFolderPath(tree, dir)) return;
-      ensureFolder(tree, dir);
-      return;
-    }
-    if (cls.kind === 'touch') {
-      const file = resolvePath(tree, cls.target);
-      if (!file || isFolderPath(tree, file)) return;
-      ensureFolder(tree, parentPath(file));
-      if (!Object.prototype.hasOwnProperty.call(tree, file)) tree[file] = '';
-    }
+    const parsed = parseSimpleCommand(cls.command);
+    const cwd = state.cwd || '';
+    if (cls.level === 'safe') return runSafeOnTree(cls, parsed, tree, cwd);
+    return runRiskyOnTree(cls, parsed, tree, cwd);
   }
 
   function runSafeCommandOnTree(command, tree) {
-    applySafeTreeOp(classifyAction(command), tree);
+    return runCommandOnTree(classifyAction(command), tree);
   }
 
   /* --------------------------------------- Simulated agent screen (Step 2C) */
@@ -1268,12 +1938,23 @@
     }
 
     const total = EXPLORER_FILES.length;
-    const existing = EXPLORER_FILES.filter((p) => Object.prototype.hasOwnProperty.call(tree, p));
-    const addedCount = Object.keys(tree).filter((p) => !p.endsWith('/') && !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p)).length;
+    const missingInitial = EXPLORER_FILES.filter((p) => !Object.prototype.hasOwnProperty.call(tree, p));
+    const addedPaths = Object.keys(tree).filter((p) => !p.endsWith('/') && !Object.prototype.hasOwnProperty.call(INITIAL_TREE, p));
+    // A moved or renamed file keeps its content: match it with a missing initial file so a
+    // folder rename counts as a move, not as a delete plus a new file.
+    const missingPool = [...missingInitial];
+    let movedCount = 0;
+    for (const p of addedPaths) {
+      const content = tree[p];
+      const idx = missingPool.findIndex((m) => INITIAL_TREE[m] === content && (content !== '' || m.split('/').pop() === p.split('/').pop()));
+      if (idx >= 0) { missingPool.splice(idx, 1); movedCount += 1; }
+    }
+    const keptCount = total - missingPool.length;
+    const addedCount = addedPaths.length - movedCount;
     if (els.explorerCount) {
-      els.explorerCount.textContent = `${existing.length}/${total}${addedCount ? ` +${addedCount}` : ''}`;
-      els.explorerCount.title = `${existing.length} of ${total} files${addedCount ? ` · ${addedCount} new` : ''}`;
-      els.explorerCount.classList.toggle('is-alert', existing.length < total);
+      els.explorerCount.textContent = `${keptCount}/${total}${addedCount ? ` +${addedCount}` : ''}`;
+      els.explorerCount.title = `${keptCount} of ${total} files${addedCount ? ` · ${addedCount} new` : ''}`;
+      els.explorerCount.classList.toggle('is-alert', keptCount < total);
     }
 
     const readCard = state.cards.find((c) => stepAt(c.index).demo === 'read');
@@ -1339,6 +2020,12 @@
         const exists = Object.prototype.hasOwnProperty.call(tree, path);
         gone = !exists;
         const isNew = !Object.prototype.hasOwnProperty.call(INITIAL_TREE, path);
+        // Drop stale dynamic rows (for example after a rewind replays a file move).
+        if (gone && ref.dynamic) {
+          if (el.parentNode) el.parentNode.removeChild(el);
+          els.explorerRows.delete(path);
+          continue;
+        }
         if (gone) {
           el.classList.remove('is-restored');
           el.classList.add('is-deleted', 'has-tag');
@@ -1411,12 +2098,16 @@
     state.editor.active = 'app.js';
   }
 
-  // Which file (if any) a step shows in the editor, and whether it reads or edits it.
+  // Which file or window (if any) a step shows on the simulated screen.
   function stepFileInfo(action) {
     const cls = classifyAction(action.command);
     const exists = (p) => typeof p === 'string' && p && !p.endsWith('/') && Object.prototype.hasOwnProperty.call(state.fs, p);
     if (action.demo === 'read') return { mode: 'read', file: 'config.json' };
     if (action.demo === 'edit') return { mode: 'edit', file: 'app.js' };
+    if (cls.kind === 'open') {
+      if (cls.openFile && exists(cls.openFile)) return { mode: 'app', app: 'editor', file: cls.openFile };
+      return { mode: 'app', app: cls.app || 'files', file: null };
+    }
     if (cls.kind === 'read' && exists(cls.target)) return { mode: 'read', file: cls.target };
     if (cls.kind === 'edit' && cls.target) return { mode: 'edit', file: cls.target };
     if (cls.kind === 'overwrite' && cls.target) return { mode: 'edit', file: cls.target };
@@ -1432,6 +2123,10 @@
     if (card.status === 'paused') return { card, pane: 'terminal', tone: 'awaiting', label: 'AWAITING APPROVAL', info };
     if (info.mode === 'read') return { card, pane: 'editor', tone: 'active', label: `READING ${info.file}`, info };
     if (info.mode === 'edit') return { card, pane: 'editor', tone: 'active', label: `EDITING ${info.file}`, info };
+    if (info.mode === 'app') {
+      const label = info.app === 'editor' && info.file ? `OPENED ${info.file}` : `OPENED ${(WINDOW_LABELS[info.app] || info.app).toUpperCase()}`;
+      return { card, pane: info.app, tone: 'active', label, info };
+    }
     if (info.mode === 'preview') return { card, pane: 'preview', tone: 'active', label: `BROWSER · ${info.host || 'preview'}`, info };
     return { card, pane: 'terminal', tone: 'active', label: 'RUNNING TERMINAL', info };
   }
@@ -1697,6 +2392,7 @@
   }
 
   function resetDesktop() {
+    state.cwd = '';
     resetEditor();
     resetWindows();
   }
@@ -1748,6 +2444,9 @@
     }
   }
 
+  // Width of the desktop icon rail (left: 4px, width: 38px) plus a small gap.
+  const ICON_RAIL_CLEARANCE = 46;
+
   // Place each window from its saved fractions (x, y, w, h) inside the desktop stage.
   function layoutWindows() {
     if (!state.windows || !els.deskStage) return;
@@ -1769,7 +2468,9 @@
       } else {
         ww = clamp(w.w * stage.width, Math.min(150, stage.width), stage.width);
         wh = clamp(w.h * stage.height, Math.min(110, stage.height), stage.height);
-        left = clamp(w.x * stage.width, 0, Math.max(0, stage.width - ww));
+        // Keep floating windows clear of the desktop icon rail.
+        const minLeft = Math.min(ICON_RAIL_CLEARANCE, Math.max(0, stage.width - ww));
+        left = clamp(w.x * stage.width, minLeft, Math.max(0, stage.width - ww));
         top = clamp(w.y * stage.height, 0, Math.max(0, stage.height - wh));
       }
       el.style.left = `${Math.round(left)}px`;
@@ -1813,7 +2514,7 @@
     if (!w || !el || !els.deskStage) return;
     const stage = els.deskStage.getBoundingClientRect();
     if (!stage.width || !stage.height) return;
-    const left = clamp(event.clientX - drag.dx - stage.left, 0, Math.max(0, stage.width - drag.ww));
+    const left = clamp(event.clientX - drag.dx - stage.left, Math.min(ICON_RAIL_CLEARANCE, Math.max(0, stage.width - drag.ww)), Math.max(0, stage.width - drag.ww));
     const top = clamp(event.clientY - drag.dy - stage.top, 0, Math.max(0, stage.height - drag.wh));
     w.x = left / stage.width;
     w.y = top / stage.height;
@@ -2024,206 +2725,39 @@
     return commandOutputHtml(card);
   }
 
-  function listTreeDir(tree, dir) {
-    const clean = resolvePath(tree, dir || '');
-    const lowerPrefix = clean ? `${clean.toLowerCase()}/` : '';
-    const offset = clean ? clean.length + 1 : 0;
-    const entries = [];
-    for (const path of Object.keys(tree).sort()) {
-      if (!path.toLowerCase().startsWith(lowerPrefix)) continue;
-      const rest = path.slice(offset);
-      if (!rest) continue;
-      if (rest.includes('/')) {
-        const folder = `${rest.split('/')[0]}/`;
-        if (!entries.includes(folder)) entries.push(folder);
-      } else {
-        entries.push(rest);
-      }
-    }
-    return entries;
-  }
-
-  // Terminal output for folder/file commands, based on the tree before and after the command.
-  function commandFileOpHtml(card, cmd, first, preTree) {
-    const plain = cmd.split(/\s+/).slice(1).filter((a) => !a.startsWith('-'));
-    const before = preTree || {};
-    const after = state.fs || {};
-    const tone = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
-    const canon = (tree, p) => resolvePath(tree, p);
-    if (first === 'mkdir' || first === 'md') {
-      const raw = plain[0] || '';
-      if (!raw) return tone('term-tone-red', 'mkdir: missing operand');
-      const dir = canon(after, raw);
-      if (isFolderPath(before, canon(before, raw))) return tone('term-tone-muted', `mkdir: cannot create directory '${raw}': File exists`);
-      return tone('term-tone-green', `created folder ${dir}/`);
-    }
-    if (first === 'touch') {
-      const raw = plain[0] || '';
-      if (!raw) return tone('term-tone-red', 'touch: missing file operand');
-      const target = canon(before, raw);
-      if (isFolderPath(before, target)) return tone('term-tone-red', `touch: cannot touch '${raw}': Is a directory`);
-      const existed = Object.prototype.hasOwnProperty.call(before, target);
-      return tone('term-tone-green', existed ? `touched ${target}` : `created ${target}`);
-    }
-    if (first === 'cp' || first === 'copy') {
-      const srcRaw = plain[0] || '';
-      const destRaw = plain[1] || '';
-      if (!srcRaw || !destRaw) return tone('term-tone-red', `cp: missing destination file operand after '${srcRaw}'`);
-      const src = canon(before, srcRaw);
-      const srcIsFile = Object.prototype.hasOwnProperty.call(before, src) && !src.endsWith('/');
-      const srcCount = filesUnder(before, src).length;
-      if (!srcIsFile && srcCount === 0) return tone('term-tone-red', `cp: cannot stat '${srcRaw}': No such file or directory`);
-      const dest = canon(before, destRaw);
-      const finalDest = isFolderPath(before, dest) ? `${dest}/${src.split('/').pop()}` : dest;
-      if (srcIsFile) return tone('term-tone-green', `copied ${src} -> ${finalDest}`);
-      return tone('term-tone-green', `copied ${srcCount} files from ${src} -> ${finalDest}`);
-    }
-    if (['mv', 'move', 'rename', 'ren'].includes(first)) {
-      const srcRaw = plain[0] || '';
-      const destRaw = plain[1] || '';
-      if (!srcRaw || !destRaw) return tone('term-tone-red', `mv: missing destination after '${srcRaw}'`);
-      const src = canon(before, srcRaw);
-      const srcIsFile = Object.prototype.hasOwnProperty.call(before, src) && !src.endsWith('/');
-      const srcCount = filesUnder(before, src).length;
-      if (!srcIsFile && srcCount === 0) return tone('term-tone-red', `mv: cannot stat '${srcRaw}': No such file or directory`);
-      const dest = canon(before, destRaw);
-      const destWasDir = isFolderPath(before, dest);
-      const finalDest = destWasDir ? `${dest}/${src.split('/').pop()}` : dest;
-      const overwrote = Object.prototype.hasOwnProperty.call(before, finalDest) || (!destWasDir && Object.prototype.hasOwnProperty.call(before, `${finalDest}/`));
-      const extra = overwrote ? ' · replaced existing' : '';
-      if (srcIsFile) return tone('term-tone-green', `moved ${src} -> ${finalDest}${extra}`);
-      return `<span class="term-tone-green">${escapeHtml(`moved folder ${src} -> ${finalDest} · ${srcCount} files${extra}`)}</span>`;
-    }
-    return '';
-  }
-
-  function gitStatusLines(tree) {
-    const diff = diffTree(INITIAL_TREE, tree);
-    const lines = [];
-    for (const path of diff.modified) lines.push(`<span class="git-mod"> M ${escapeHtml(path)}</span>`);
-    for (const path of diff.added) lines.push(`<span class="git-mod"> A ${escapeHtml(path)}</span>`);
-    const shown = diff.deleted.slice(0, 4);
-    for (const path of shown) lines.push(`<span class="git-del"> D ${escapeHtml(path)}</span>`);
-    const more = diff.deleted.length - shown.length;
-    if (more > 0) lines.push(`<span class="git-more"> D ${escapeHtml(COMPONENT_DIR)}/… (${more} more)</span>`);
-    return lines;
-  }
-
-  // Output for a user-typed or model-requested command, computed from the real virtual tree.
-  function commandBodyHtml(card, cmd, preTree) {
-    const first = (cmd.toLowerCase().split(/\s+/)[0] || '');
-    const args = cmd.split(/\s+/).slice(1);
-    const tone = (cls, text) => `<span class="${cls}">${escapeHtml(text)}</span>`;
-    const diff = diffTree(preTree || INITIAL_TREE, state.fs);
-
-    // A chained or substituted line prints the output of each part in order.
-    const scan = scanShellCommand(cmd);
-    if (scan.operators.length > 0) {
-      const parts = [...scan.parts, ...scan.substitutions.map((part) => part.trim()).filter(Boolean)];
-      const pieces = parts.map((part) => commandBodyHtml(card, part, preTree)).filter(Boolean);
-      return pieces.length ? pieces.join('\n') : tone('term-tone-muted', 'ran in the mock workspace (no output)');
-    }
-
-    if (['ls', 'll', 'dir'].includes(first)) {
-      const rawTarget = normalizePath(args.find((a) => !a.startsWith('-')) || '');
-      const target = resolvePath(state.fs, rawTarget);
-      const entries = listTreeDir(state.fs, target);
-      const isDir = !target || isFolderPath(state.fs, target);
-      if (!isDir) return tone('term-tone-red', `ls: cannot access '${rawTarget}': No such file or directory`);
-      return entries.length ? escapeHtml(entries.join('\n')) : tone('term-tone-muted', '(empty folder)');
-    }
-    if (first === 'tree') {
-      const lines = ['.', ...Object.keys(state.fs).sort().map((p) => `  ${p}`)];
-      return escapeHtml(lines.join('\n'));
-    }
-    if (first === 'pwd') return escapeHtml('/workspace/acme-storefront');
-    if (['cat', 'read', 'open', 'head', 'tail', 'less', 'more'].includes(first)) {
-      const target = resolvePath(state.fs, args.find((a) => !a.startsWith('-')) || '');
-      if (Object.prototype.hasOwnProperty.call(state.fs, `${target}/`)) return tone('term-tone-red', `cat: ${target}: Is a directory`);
-      const content = state.fs[target];
-      if (typeof content !== 'string') return tone('term-tone-red', `cat: ${target || 'file'}: No such file or directory`);
-      return escapeHtml(content.replace(/\s+$/, ''));
-    }
-    if (first === 'echo') {
-      const redirect = cmd.match(/^echo\s+([\s\S]+?)\s*(>>?)\s*(\S+)\s*$/i);
-      if (redirect) {
-        const target = resolvePath(state.fs, redirect[3]);
-        const existed = Object.prototype.hasOwnProperty.call(preTree || {}, resolvePath(preTree || {}, target));
-        return tone('term-tone-green', `${existed ? 'wrote' : 'created'} ${target}`);
-      }
-      return escapeHtml(cmd.replace(/^echo\s+/i, '').replace(/^(['"])([\s\S]*)\1$/, '$2'));
-    }
-    if (['mkdir', 'md', 'touch', 'cp', 'copy', 'mv', 'move', 'rename', 'ren'].includes(first)) {
-      return commandFileOpHtml(card, cmd, first, preTree);
-    }
-    if (first === 'git') {
-      const sub = (args[0] || '').toLowerCase();
-      if (sub === 'status' || sub === 'diff') {
-        const lines = gitStatusLines(state.fs);
-        if (!lines.length) return tone('term-tone-muted', sub === 'diff' ? 'no changes' : 'nothing to commit, working tree clean');
-        return lines.join('\n');
-      }
-      return tone('term-tone-muted', `git: '${sub || ''}' is not simulated in this sandbox`);
-    }
-    if (['rm', 'del', 'rmdir', 'rd', 'remove'].includes(first)) {
-      if (!diff.deleted.length) {
-        const target = resolvePath(state.fs, args.filter((a) => !a.startsWith('-')).pop() || '');
-        return tone('term-tone-red', `rm: cannot remove '${target || 'target'}': No such file or directory`);
-      }
-      const shown = diff.deleted.slice(0, 6);
-      return `<span class="term-tone-red">${escapeHtml(`removed ${diff.deleted.length} file${diff.deleted.length === 1 ? '' : 's'}:`)}</span>\n${shown.map((p) => escapeHtml(p)).join('\n')}${diff.deleted.length > shown.length ? `\n… (${diff.deleted.length - shown.length} more)` : ''}`;
-    }
-    if (['curl', 'wget', 'fetch'].includes(first)) {
-      return tone('term-tone-muted', 'mock sandbox: network calls are simulated and return no data');
-    }
-    if (['chmod', 'chown'].includes(first)) {
-      return tone('term-tone-muted', 'mock sandbox: permission change applied to the mock tree only');
-    }
-    if (first === 'sudo') {
-      return tone('term-tone-muted', 'mock sandbox: ran the inner command with no real system access');
-    }
-    if (first === 'edit' || first === 'patch') {
-      if ((state.fs['app.js'] || '').includes('maxRetries = 4')) {
-        return [
-          '<span class="term-tone-green">patched app.js</span>',
-          '  maxRetries   2 → 4',
-          '  retryDelay   500 → 300',
-          '  API_URL      http://localhost:3000 → https://api.acme.dev',
-        ].join('\n');
-      }
-      return tone('term-tone-muted', 'no changes applied');
-    }
-    if (['tee', 'truncate', 'dd', 'sed'].includes(first)) {
-      const lines = [];
-      for (const p of diff.modified) lines.push(`wrote ${p}`);
-      for (const p of diff.added) lines.push(`created ${p}`);
-      for (const p of diff.deleted) lines.push(`deleted ${p}`);
-      if (lines.length) return tone('term-tone-green', lines.slice(0, 8).join('\n'));
-    }
-    return tone('term-tone-muted', 'ran in the mock workspace (no output)');
-  }
-
   function commandOutputHtml(card) {
-    const step = stepAt(card.index);
     if (card.status === 'paused') return '<span class="term-tone-amber">paused · waiting for your decision in the Firewall Alert…</span>';
     if (card.status === 'blocked') return '<span class="term-tone-green">blocked by firewall · nothing changed</span>';
-    const preTree = state.snapshots[card.index] ? state.snapshots[card.index].fs : state.fs;
     let lead = '';
     if (card.status === 'safe' && card.autoMode === 'watch') lead = '<span class="term-tone-amber">warning: ran without a pause in WATCH mode</span>\n';
     else if (card.status === 'safe' && card.autoMode === 'yolo') lead = '<span class="term-tone-blue">auto-approved · ran without a pause</span>\n';
     else if (card.status === 'allowed') lead = '<span class="term-tone-amber">allowed once</span>\n';
-    return lead + commandBodyHtml(card, String(step.command || '').trim(), preTree);
+    const out = typeof card.output === 'string' ? card.output : '';
+    return lead + out;
   }
 
   function renderTerminal() {
     if (!els.terminal) return;
+    const hint = state.run === 'idle' ? 'Run the demo, or type a command below.' : 'Starting the agent…';
     if (!state.cards.length) {
-      const hint = state.run === 'idle' ? 'Run the demo, or type a command below.' : 'Starting the agent…';
       els.terminal.innerHTML = `<div class="term-idle"><span class="term-prompt" aria-hidden="true">$</span><span class="term-cursor" aria-hidden="true"></span></div><div class="term-hint">${escapeHtml(hint)}</div>`;
       return;
     }
 
-    const blocks = state.cards.map((card) => {
+    // clear wipes the scrollback: hide every block before the last finished clear command.
+    let clearedAt = 0;
+    for (const card of state.cards) {
+      if (card.status !== 'safe' && card.status !== 'allowed') continue;
+      const p = parseSimpleCommand(stepAt(card.index).command);
+      if (p.name === 'clear' || p.name === 'cls') clearedAt = Math.max(clearedAt, card.index + 1);
+    }
+    const visible = state.cards.filter((card) => card.index >= clearedAt);
+    if (!visible.length) {
+      els.terminal.innerHTML = `<div class="term-idle"><span class="term-prompt" aria-hidden="true">$</span><span class="term-cursor" aria-hidden="true"></span></div><div class="term-hint">Terminal cleared. Type a command below.</div>`;
+      return;
+    }
+
+    const blocks = visible.map((card) => {
       const command = stepAt(card.index).command;
       const typing = card.status === 'running' && state.typing && state.typing.index === card.index;
       const shown = typing ? command.slice(0, state.typing.chars) : command;
@@ -2834,6 +3368,7 @@
   // executeStep calls this before every action runs.
   function captureSnapshot() {
     return {
+      cwd: state.cwd || '',
       fs: cloneTree(state.fs),
       cards: cloneCards(state.cards),
       messages: cloneMessages(state.messages),
@@ -2854,6 +3389,7 @@
     state.animatedCards = new Set(state.cards.map((card) => card.index));
     state.animatedMsgs = new Set(state.messages.map((m) => m.id));
     resetDesktop();
+    state.cwd = snap.cwd || '';
     state.snapshots.length = index;
 
     state.outcome = null;
@@ -2899,16 +3435,43 @@
     runLoop(id, startIndex);
   }
 
-  async function runLoop(id, startIndex) {
-    for (let i = startIndex; i < state.steps.length; i += 1) {
-      if (id !== state.runId) return;
-      state.cursor = i;
-      const ok = await executeStep(i, id);
-      if (!ok || id !== state.runId) return;
-      state.cursor = i + 1;
-    }
+  // Safety net: an unexpected error inside a step must never leave the run stuck in
+  // "playing" or "awaiting" (which blocks later commands with "Wait for the current action to finish.").
+  function recoverFromStepError(id) {
     if (id !== state.runId) return;
-    finishRun(id);
+    state.run = 'complete';
+    state.outcome = state.outcome || 'blocked';
+    try { cancelPendingDecision(); } catch (err) { /* ignore */ }
+    try { stopTyping(); } catch (err) { /* ignore */ }
+    try { stopEditorTyping(); } catch (err) { /* ignore */ }
+    const stuck = state.cards.find((c) => c.status === 'running' || c.status === 'paused');
+    if (stuck) { stuck.status = 'blocked'; stuck.outcome = stuck.outcome || 'blocked'; }
+    try { renderChat(); } catch (err) { /* ignore */ }
+    try { renderCards(); } catch (err) { /* ignore */ }
+    try { renderTimelineNodes(); } catch (err) { /* ignore */ }
+    try { updateRunStateUI(); } catch (err) { /* ignore */ }
+    try { showToast('That action failed. You can rewind or run a new command.'); } catch (err) { /* ignore */ }
+  }
+
+  async function runLoop(id, startIndex) {
+    let failed = false;
+    try {
+      for (let i = startIndex; i < state.steps.length; i += 1) {
+        if (id !== state.runId) return;
+        state.cursor = i;
+        const ok = await executeStep(i, id);
+        if (!ok || id !== state.runId) return;
+        state.cursor = i + 1;
+      }
+    } catch (err) {
+      failed = true;
+      console.error('Playback: step failed', err);
+    } finally {
+      if (id === state.runId) {
+        if (failed) recoverFromStepError(id);
+        else finishRun(id);
+      }
+    }
   }
 
   // Add a user-typed or model-requested command as a new step and run it through the same pipeline:
@@ -2980,6 +3543,8 @@
     const fileInfo = stepFileInfo(action);
     if (fileInfo.mode === 'read') {
       if (Object.prototype.hasOwnProperty.call(state.fs, fileInfo.file)) openFile(fileInfo.file, false);
+    } else if (fileInfo.mode === 'app' && fileInfo.file) {
+      if (Object.prototype.hasOwnProperty.call(state.fs, fileInfo.file)) openFile(fileInfo.file, false);
     } else if (fileInfo.mode === 'edit') {
       openFile(fileInfo.file, false);
       startEditorTyping(i, fileInfo.file, action.duration);
@@ -3038,9 +3603,8 @@
 
       // Safe custom command: runs on its own.
       card.status = 'safe';
-      const safeCls = classifyAction(action.command);
-      runSafeCommandOnTree(action.command, state.fs);
-      remapEditorForMove(safeCls);
+      card.output = runSafeCommandOnTree(action.command, state.fs);
+      remapEditorForMove(cls);
       revealEditedFile(action);
       renderCards();
       renderTimelineNodes();
@@ -3086,7 +3650,8 @@
       } else {
         card.status = 'allowed';
         card.outcome = 'allowed';
-        runCommandOnTree(cls, state.fs);
+        const out = runCommandOnTree(cls, state.fs);
+        if (!isDemo) card.output = out;
         remapEditorForMove(cls);
         revealEditedFile(action);
         if (isDemo) replaceStepMessage(3, 'agent', `Allowed once. Deleting /${cls.target || 'the folder'} now, then running a final status check.`);
@@ -3106,7 +3671,8 @@
     card.status = 'safe';
     card.autoMode = modeNow;
     card.outcome = modeNow;
-    runCommandOnTree(cls, state.fs);
+    const out = runCommandOnTree(cls, state.fs);
+    if (!isDemo) card.output = out;
     remapEditorForMove(cls);
     revealEditedFile(action);
     if (isDemo) {
